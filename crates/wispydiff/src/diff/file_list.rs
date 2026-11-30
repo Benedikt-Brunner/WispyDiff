@@ -1,7 +1,6 @@
 //! The file list: a flat list or a directory tree (`t`), the file filter menu (`f`), and the
 //! sidebar's resizable edge.
 
-use std::collections::BTreeMap;
 
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt;
@@ -12,7 +11,7 @@ use gpui_kit::{
 
 use super::layout::Mode;
 use super::rows::{comment_icon, status_color, status_letter};
-use super::{extension_suffixes, DiffViewer, FileFilter};
+use super::{menu_extensions, DiffViewer, FileFilter};
 use crate::logic::file_tree::{ancestors, build_tree, tree_rows, TreeNode};
 use crate::settings;
 use crate::ui::{palette, u};
@@ -364,34 +363,9 @@ impl DiffViewer {
             .collect()
     }
 
-    /// The menu's extensions: each with its file count and depth. Under an extension come the
-    /// multi-part ones ending in it that two files or more share (".unit.php" under ".php"), so
-    /// e.g. unit tests can be left out alone; files without one last.
+    /// The menu's extensions for the files in view (see [`menu_extensions`]).
     pub(crate) fn extensions(&self) -> Vec<(String, usize, usize)> {
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for f in &self.view.summary.files {
-            let suffixes = extension_suffixes(&f.path);
-            if suffixes.is_empty() {
-                *counts.entry(String::new()).or_default() += 1;
-            }
-            for s in suffixes {
-                *counts.entry(s).or_default() += 1;
-            }
-        }
-        let none = counts.remove("");
-        let parts = |s: &str| s.matches('.').count();
-        let mut out = Vec::new();
-        for (base, n) in counts.iter().filter(|(s, _)| parts(s) == 1) {
-            out.push((base.clone(), *n, 0));
-            // Longer ones after the shorter ones they end in (".a.unit.php" under ".unit.php").
-            let mut more: Vec<(&String, &usize)> = counts.iter().filter(|(s, c)| parts(s) > 1 && **c >= 2 && s.ends_with(base.as_str())).collect();
-            more.sort_by(|a, b| a.0.split('.').rev().cmp(b.0.split('.').rev()));
-            out.extend(more.into_iter().map(|(s, c)| (s.clone(), *c, parts(s) - 1)));
-        }
-        if let Some(n) = none {
-            out.push((String::new(), n, 0));
-        }
-        out
+        menu_extensions(self.view.summary.files.iter().map(|f| f.path.as_str()))
     }
 
     /// Ticking an extension (or "Show all") switches a filter that was off back on.

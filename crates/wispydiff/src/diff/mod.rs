@@ -223,6 +223,42 @@ pub fn extension_suffixes(path: &str) -> Vec<String> {
     out
 }
 
+/// The file filter menu's extensions: each with its file count and depth. Under an extension come
+/// the multi-part ones ending in it (".unit.php" under ".php"), so e.g. unit tests can be left out
+/// alone; files without one last. A multi-part one a single file has is listed only when its extra
+/// parts are lowercase, like a marker (".unit.php", ".integration.php") rather than part of a name
+/// ("Foo.Bar.php").
+pub fn menu_extensions<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<(String, usize, usize)> {
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for path in paths {
+        let suffixes = extension_suffixes(path);
+        if suffixes.is_empty() {
+            *counts.entry(String::new()).or_default() += 1;
+        }
+        for s in suffixes {
+            *counts.entry(s).or_default() += 1;
+        }
+    }
+    let none = counts.remove("");
+    let parts = |s: &str| s.matches('.').count();
+    let marker = |s: &str| s.rsplit_once('.').is_some_and(|(head, _)| !head.chars().any(|c| c.is_uppercase()));
+    let mut out = Vec::new();
+    for (base, n) in counts.iter().filter(|(s, _)| parts(s) == 1) {
+        out.push((base.clone(), *n, 0));
+        // Longer ones after the shorter ones they end in (".a.unit.php" under ".unit.php").
+        let mut more: Vec<(&String, &usize)> = counts
+            .iter()
+            .filter(|(s, c)| parts(s) > 1 && s.ends_with(base.as_str()) && (**c >= 2 || marker(s)))
+            .collect();
+        more.sort_by(|a, b| a.0.split('.').rev().cmp(b.0.split('.').rev()));
+        out.extend(more.into_iter().map(|(s, c)| (s.clone(), *c, parts(s) - 1)));
+    }
+    if let Some(n) = none {
+        out.push((String::new(), n, 0));
+    }
+    out
+}
+
 /// Whether `filter` leaves out `path` (any of its extensions unticked).
 pub fn filter_hides(filter: &FileFilter, path: &str) -> bool {
     let suffixes = extension_suffixes(path);
@@ -3039,5 +3075,21 @@ mod extension_tests {
         let none = FileFilter { exts: vec![String::new()], off: false };
         assert!(filter_hides(&none, "Makefile"));
         assert!(!filter_hides(&none, "a.php"));
+    }
+
+    #[test]
+    fn menu_lists_a_single_test_file_extension() {
+        let menu = menu_extensions(["src/Ledger.php", "src/Ledger.integration.php", "src/Foo.Bar.php", "config.yml"]);
+        assert_eq!(
+            menu,
+            [
+                (".php".to_string(), 3, 0),
+                (".integration.php".to_string(), 1, 1),
+                (".yml".to_string(), 1, 0),
+            ]
+        );
+        // Shared by two files, a capitalised one is listed too.
+        let menu = menu_extensions(["a/Foo.Bar.php", "b/Baz.Bar.php"]);
+        assert_eq!(menu, [(".php".to_string(), 2, 0), (".Bar.php".to_string(), 2, 1)]);
     }
 }
