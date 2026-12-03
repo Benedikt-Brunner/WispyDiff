@@ -443,7 +443,13 @@ pub fn first_prompt(context: &Context, question: &str) -> String {
          and yours) by ref, `edit_draft` and `delete_draft` change them. When the reviewer asks you to write review \
          comments, add each one with `add_draft_comment` instead of writing it into your answer, on the PR where it \
          fits best: the one that introduced the code it's about, even when that's another PR of the stack than the \
-         ones in view. Nothing reaches GitHub until the reviewer submits the review.\n\n",
+         ones in view. Nothing reaches GitHub until the reviewer submits the review.\n\n\
+         When the code can settle a question, settle it yourself before you answer, whatever you were asked (a \
+         walkthrough and an explanation too, not only a review): read the function, trace where a value or mode \
+         is decided, look at the other PRs. Don't hand the reviewer \"points worth checking\", \"worth confirming \
+         in X\" or \"assuming Y behaves like…\"; say what you found and where, and whether it's a real problem. \
+         Leave something open only when the checkout and the stack can't answer it (production data, runtime \
+         behaviour, the author's intent), and say why.\n\n",
     );
     prompt.push_str(&people(context));
     prompt.push_str(&format!("In view: {}\n", context.range_label));
@@ -487,7 +493,7 @@ pub fn first_prompt(context: &Context, question: &str) -> String {
         "\nThe files changed in the range are listed below, without their changes; files not listed are unchanged. \
          The checkout shows code only as it is at the head, not what the PRs did to it. So before you call any code \
          in a listed file new, added, changed, removed, moved or existing, look at that file's diff with `file_diff` \
-         (across the range, or in one of its PRs); if you haven't, say you haven't checked. Read the checkout for \
+         (across the range, or in one of its PRs) first. Read the checkout for \
          the surrounding code.\n",
     );
     for file in &context.files {
