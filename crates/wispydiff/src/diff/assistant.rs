@@ -66,10 +66,10 @@ impl AskContext {
 }
 
 /// The question being answered, the answer so far and what the assistant did to the drafts.
-struct Pending {
+pub(super) struct Pending {
     thread_id: Option<String>,
     question: String,
-    text: String,
+    pub(super) text: String,
     comments: Vec<CommentOutcome>,
 }
 
@@ -111,7 +111,7 @@ pub struct AssistantPanel {
     pub active: Option<String>,
     note: Option<String>,
     pub threads: Vec<Thread>,
-    pending: Option<Pending>,
+    pub(super) pending: Option<Pending>,
     provider: Provider,
     model: String,
     effort: String,
@@ -132,13 +132,25 @@ pub struct AssistantPanel {
     /// The question's placeholder needs updating (an answer started a conversation).
     placeholder_stale: bool,
     pub width: f32,
-    scroll: ScrollHandle,
+    pub(super) scroll: ScrollHandle,
+    /// Glides the conversation along with the answer being written, see [`AssistantPanel::follow_step`].
+    follow: Option<Follow>,
     focus: FocusHandle,
     _ask: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<AssistantPanelEvent> for AssistantPanel {}
+
+/// Following the answer being written.
+struct Follow {
+    /// The offset the glide set last; anything else means the reader scrolled.
+    set: gpui_kit::Pixels,
+    /// The conversation changed: a step is due once it's laid out.
+    dirty: bool,
+    /// A step is booked for the next frame.
+    scheduled: bool,
+}
 
 /// The repo's panel (created on first use, its threads loaded), kept up to date with `viewer`'s
 /// view, and wired to `viewer`; shown when it's open on this stack.
@@ -212,6 +224,7 @@ pub fn open(viewer: &mut DiffViewer, panel: &Entity<AssistantPanel>, context: As
         p.menus.close(window, cx);
         p.load_threads(cx);
         p.update_placeholder(window, cx);
+        p.follow = None;
         p.scroll.scroll_to_bottom();
         p.question.update(cx, |q, cx| q.focus(window, cx));
         cx.notify();
@@ -291,6 +304,7 @@ impl AssistantPanel {
             placeholder_stale: false,
             width,
             scroll: ScrollHandle::new(),
+            follow: None,
             focus: cx.focus_handle(),
             _ask: None,
             _subscriptions: subscriptions,
@@ -509,7 +523,7 @@ impl AssistantPanel {
                         }
                         _ => {}
                     }
-                    this.scroll.scroll_to_bottom();
+                    this.follow_changed();
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -532,12 +546,13 @@ impl AssistantPanel {
                 this.pending = None;
                 // A list read while the answer was streaming lacks it.
                 this.load_threads(cx);
-                this.scroll.scroll_to_bottom();
+                this.follow_changed();
                 cx.notify();
             });
         }));
-        // The question just sent is shown even if the conversation was scrolled up.
-        self.scroll.scroll_to_bottom();
+        // The question just sent glides into view even if the conversation was scrolled up, and the
+        // answer follows it.
+        self.follow = Some(Follow { set: self.scroll.offset().y, dirty: true, scheduled: false });
         cx.notify();
     }
 
@@ -585,6 +600,7 @@ impl AssistantPanel {
         .detach();
         self.threads.retain(|t| t.id != id);
         self.active = None;
+        self.follow = None;
         cx.notify();
     }
 
@@ -767,12 +783,76 @@ impl AssistantPanel {
             .into_any_element()
     }
 
+    /// The conversation changed while following the answer.
+    fn follow_changed(&mut self) {
+        if let Some(follow) = &mut self.follow {
+            follow.dirty = true;
+        }
+    }
+
+    /// The conversation body's child holding the latest question: the pending one while it's being
+    /// answered (the last child), then the thread's last question — the same child index, so the
+    /// glide carries on across the answer's completion.
+    fn question_child(&self) -> Option<usize> {
+        let thread = self.active.as_ref().and_then(|id| self.threads.iter().find(|t| t.id == *id));
+        let messages = thread.map_or(0, |t| t.messages.len());
+        if self.pending.as_ref().is_some_and(|pd| pd.thread_id == self.active) {
+            return Some(messages);
+        }
+        thread?.messages.iter().rposition(|m| m.role == "user")
+    }
+
+    /// One frame of following the answer: glides towards the bottom, but no further than the latest
+    /// question at the top, so a long answer never pushes its question out of view. Ends once the
+    /// answer is in and the glide has arrived, or as soon as the reader scrolls themselves.
+    fn follow_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(follow) = &mut self.follow else { return };
+        follow.scheduled = false;
+        follow.dirty = false;
+        let set = follow.set;
+        let current = self.scroll.offset().y;
+        let max = self.scroll.max_offset().y;
+        // The reader scrolled (wheel, scrollbar, keys) — unless layout only clamped the offset
+        // because the content got shorter.
+        let clamped = set < current && (current + max).abs() < px(0.5);
+        if (current - set).abs() > px(0.5) && !clamped {
+            self.follow = None;
+            return;
+        }
+        // Child bounds are where the children are laid out, before scrolling.
+        let anchored = self.question_child().and_then(|ix| Some((self.scroll.bounds_for_item(0)?, self.scroll.bounds_for_item(ix)?)));
+        let Some((first, question)) = anchored else {
+            // Not laid out (yet): the next render tries again.
+            if self.pending.is_none() {
+                self.follow = None;
+            }
+            return;
+        };
+        let target = (-max).max(first.top() - question.top()).min(px(0.));
+        let distance = target - current;
+        // Most of the way in a few frames, but never more than a tenth of the panel per frame.
+        let cap = self.scroll.bounds().size.height.max(px(100.)) / 10.;
+        let magnitude = distance.abs().min(cap).min((distance.abs() * 0.2).max(px(2.)));
+        let next = if distance.abs() < px(0.5) { target } else if distance < px(0.) { current - magnitude } else { current + magnitude };
+        let Some(follow) = &mut self.follow else { return };
+        if next != current {
+            self.scroll.set_offset(gpui_kit::point(self.scroll.offset().x, next));
+            follow.set = next;
+            follow.scheduled = true;
+            cx.on_next_frame(window, |this, window, cx| this.follow_step(window, cx));
+            cx.notify();
+        } else if self.pending.is_none() {
+            self.follow = None;
+        }
+    }
+
     fn pick(&mut self, menu: &str, value: String, window: &mut Window, cx: &mut Context<Self>) {
         match menu {
             "assistant-threads" => {
                 self.active = (!value.is_empty()).then_some(value);
                 self.note = None;
                 self.sign_in = None;
+                self.follow = None;
                 self.scroll.scroll_to_bottom();
                 self.update_placeholder(window, cx);
                 self.question.update(cx, |q, cx| q.focus(window, cx));
@@ -827,6 +907,11 @@ impl Render for AssistantPanel {
         let p = palette(cx).clone();
         if std::mem::take(&mut self.placeholder_stale) {
             self.update_placeholder(window, cx);
+        }
+        // A change to the conversation (a delta, the finished answer) moves the glide on once laid out.
+        if let Some(follow) = self.follow.as_mut().filter(|f| f.dirty && !f.scheduled) {
+            follow.scheduled = true;
+            cx.on_next_frame(window, |this, window, cx| this.follow_step(window, cx));
         }
         let opts = self.render_options(cx);
         let active = self.active.as_ref().and_then(|id| self.threads.iter().find(|t| t.id == *id)).cloned();

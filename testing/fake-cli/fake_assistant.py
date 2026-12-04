@@ -48,8 +48,13 @@ def main(provider):
         if question == "expired":
             emit({"type": "result", "subtype": "success", "is_error": True, "result": "Failed to authenticate: OAuth session expired and could not be refreshed"})
             return
+        # `{wait}` in an answer holds the stream there until the test says go.
         for word in answer.split(" "):
+            if word == "{wait}":
+                wait_for_go()
+                continue
             emit({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": word + " "}}})
+        answer = answer.replace("{wait} ", "")
         emit({"type": "assistant", "message": {"content": [{"type": "text", "text": answer}]}})
         emit({"type": "result", "subtype": "success", "is_error": False, "result": answer})
     else:
