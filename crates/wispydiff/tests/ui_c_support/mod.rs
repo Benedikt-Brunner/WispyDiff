@@ -229,6 +229,16 @@ impl Ui {
         cx.update_window(self.window, |_, w, cx| w.render_frame(cx))
             .unwrap();
     }
+    /// Draws frames, delivering what each booked for the next (glides), until none books one.
+    pub fn frames(&self, cx: &mut TestAppContext) {
+        for _ in 0..500 {
+            self.frame(cx);
+            if cx.update_window(self.window, |_, w, cx| w.simulate_next_frame(cx)).unwrap() == 0 {
+                return;
+            }
+        }
+        panic!("frames keep booking further frames");
+    }
     pub fn keys(&self, cx: &mut TestAppContext, keys: &str) {
         cx.simulate_keystrokes(self.window, keys);
         self.frame(cx);

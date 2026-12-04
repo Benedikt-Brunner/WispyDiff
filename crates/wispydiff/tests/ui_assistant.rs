@@ -527,13 +527,95 @@ async fn sending_scrolls_conversation_to_the_new_question(cx: &mut TestAppContex
         })
     })
     .await;
-    ui.frame(cx);
+    ui.frames(cx);
     assert!(pending_visible(&ui, cx), "the sent question is scrolled into view");
     f.go();
     ui.wait(cx, "answer arrives", |cx| {
         active(&ui, cx).is_some_and(|t| t.messages.len() == 4)
     })
     .await;
+    ui.close(cx).await;
+}
+
+/// The painted extent (top, bottom) of the element named `key` and everything in it.
+fn extent(ui: &Ui, cx: &mut TestAppContext, key: &str) -> Option<(gpui_kit::Pixels, gpui_kit::Pixels)> {
+    let shown = ui.snapshots(cx);
+    let matching: Vec<_> = shown.iter().filter(|s| format!("{:?}", s.path()).contains(key)).collect();
+    let top = matching.iter().map(|s| s.bounds().top()).reduce(|a, b| a.min(b))?;
+    let bottom = matching.iter().map(|s| s.bounds().bottom()).reduce(|a, b| a.max(b))?;
+    Some((top, bottom))
+}
+
+fn wheel(ui: &Ui, cx: &mut TestAppContext, dy: f32) {
+    cx.update_window(ui.window, |_, w, cx| {
+        use gpui_kit::InputEvent;
+        w.dispatch_event(
+            gpui_kit::ScrollWheelEvent {
+                position: point(px(1250.), px(400.)),
+                delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(dy))),
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .unwrap();
+}
+
+async fn send_held(ui: &Ui, cx: &mut TestAppContext, question: &str, streamed: &str) {
+    ui.input(cx, question);
+    ui.keys(cx, "enter");
+    ui.wait(cx, "answer streams up to the hold", |cx| {
+        panel(ui, cx).read(cx).testing_pending_text().is_some_and(|t| t.trim_end().ends_with(streamed))
+    })
+    .await;
+}
+
+// A streaming answer glides in below its question and never pushes it out of view, and nothing
+// jumps when it's done; scrolling meanwhile leaves the reader where they scrolled to.
+#[gpui_kit::test]
+async fn streaming_answer_keeps_its_question_in_view(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    open(&ui, cx).await;
+    let lines = |n: usize| "x\\n\\n".repeat(n);
+    ask(&ui, cx, &format!("say:{}", lines(60))).await;
+    ui.frames(cx);
+
+    // While the answer is short, it shows up to its end, below the question.
+    send_held(&ui, cx, &format!("say:{} {{wait}} {}y", lines(3), lines(60)), "x").await;
+    ui.frames(cx);
+    let body = panel(&ui, cx).read_with(cx, |p, _| p.testing_conversation_bounds());
+    let body = (body.top(), body.bottom());
+    let question = extent(&ui, cx, "pending-question").expect("question painted");
+    let answer = extent(&ui, cx, "streaming").expect("answer painted");
+    assert!(question.0 >= body.0, "the question is in view");
+    assert!(answer.1 <= body.1 + px(1.), "the answer so far is in view");
+
+    // The rest is much longer than the panel: the question stops at the top, and stays there once
+    // the answer is in.
+    f.go();
+    ui.wait(cx, "answer arrives", |cx| active(&ui, cx).is_some_and(|t| t.messages.len() == 4)).await;
+    ui.frames(cx);
+    let id = active(&ui, cx).unwrap().id;
+    let question = extent(&ui, cx, &format!("msg-{id}-2")).expect("question painted");
+    let answer = extent(&ui, cx, &format!("msg-{id}-3")).expect("answer painted");
+    // Its text: below the conversation's and the question's own 10px padding.
+    assert!((question.0 - (body.0 + px(20.))).abs() < px(1.), "the question sits at the top: {question:?} in {body:?}");
+    assert!(answer.1 > body.1, "the answer goes on below the panel");
+
+    // Scrolling while it streams ends the glide.
+    send_held(&ui, cx, &format!("say:z {{wait}} {}", lines(60)), "z").await;
+    ui.frames(cx);
+    wheel(&ui, cx, 200.);
+    ui.frame(cx);
+    let left = extent(&ui, cx, "pending-question").expect("question painted");
+    f.go();
+    ui.wait(cx, "answer arrives", |cx| active(&ui, cx).is_some_and(|t| t.messages.len() == 6)).await;
+    ui.frames(cx);
+    let question = extent(&ui, cx, &format!("msg-{id}-4")).expect("question painted");
+    assert_eq!(question.0, left.0, "the conversation stays where the reader scrolled to");
     ui.close(cx).await;
 }
 
