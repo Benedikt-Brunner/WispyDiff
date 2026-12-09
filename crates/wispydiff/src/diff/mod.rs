@@ -617,9 +617,6 @@ impl DiffViewer {
                 let (view_id, stack_id, hi) = (self.view_id.clone(), self.stack_id.clone(), self.hi);
                 panel.update(cx, |p, cx| p.set_view(view_id, stack_id, hi, window, cx));
             }
-            if let Some(assistant) = &self.assistant {
-                let _ = assistant;
-            }
             cx.notify();
             return;
         }
@@ -2206,8 +2203,8 @@ impl DiffViewer {
         self.panel = None;
         let context = if thread.is_some() { assistant::AskContext::none(self.range_label()) } else { self.selection_context(cx) };
         let Some(panel) = self.assistant_panel.clone() else { return };
-        assistant::open(self, &panel, context, thread, window, cx);
-        self.assistant = Some(panel);
+        // Detached, it shows in its own window instead.
+        self.assistant = assistant::open(self, &panel, context, thread, window, cx).then_some(panel);
         cx.notify();
     }
 
