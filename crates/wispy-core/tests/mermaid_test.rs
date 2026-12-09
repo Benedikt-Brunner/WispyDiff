@@ -12,6 +12,10 @@ fn a_diagram_is_drawn_at_the_scale_asked_for_in_either_theme() {
     let dark = render_png(source, true, 2.).unwrap();
     assert_eq!((dark.width, dark.height), (light.width, light.height), "the theme changes colours, not the layout");
     assert_ne!(dark.png, light.png);
+    // Transparent around the drawing in either theme (Mermaid's dark one would fill it grey).
+    for diagram in [&light, &dark] {
+        assert_eq!(corner_alpha(&diagram.png), 0);
+    }
     let small = render_png(source, false, 1.).unwrap();
     assert_eq!((small.width, small.height), (light.width, light.height), "sizes are the diagram's own, whatever the scale");
     assert!(small.png.len() < light.png.len());
@@ -35,4 +39,10 @@ fn a_broken_diagram_says_why() {
     let error = render_png("flowchart TD\n  A -->\n", false, 2.).err().expect("a syntax error");
     assert!(error.contains("parse error"), "{error}");
     assert!(render_png("not a diagram at all", false, 2.).is_err());
+}
+
+/// The alpha of the top-left pixel, from the image's first row (8-bit RGBA PNG).
+fn corner_alpha(png: &[u8]) -> u8 {
+    let image = image::load_from_memory(png).unwrap().to_rgba8();
+    image.get_pixel(0, 0).0[3]
 }

@@ -1390,7 +1390,7 @@ fn render_mermaid(
                 .when(open_image.is_some(), |d| d.cursor_pointer())
                 .on_click(move |_, window, cx| {
                     if let Some(open) = &open_image {
-                        open(ViewedImage::Local(image.clone()), window, cx);
+                        open(ViewedImage::Diagram(image.clone()), window, cx);
                     }
                 })
                 .child(img(ImageSource::Image(diagram.image)).size_full()),

@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use merman::svg::export::{bundled_font_data, NativeFontContext, NativeFontOptions, RasterOptions};
-use merman::{MermaidConfig, OperationControl, PngRequest, Renderer};
+use merman::{MermaidConfig, OperationControl, PngRequest, Renderer, SvgRequest};
 
 /// A diagram drawn: PNG bytes at `scale` times its own size, and that size (CSS pixels).
 pub struct Diagram {
@@ -13,7 +13,8 @@ pub struct Diagram {
 }
 
 /// Draws `source` with Mermaid's own theme for a light or a dark window (as GitHub does), on a
-/// transparent canvas. Err: Mermaid's reason (a syntax error, an unknown diagram type, too big).
+/// transparent canvas (Mermaid's dark theme would fill it grey): it takes the colour of what's
+/// behind it. Err: Mermaid's reason (a syntax error, an unknown diagram type, too big).
 pub fn render_png(source: &str, dark: bool, scale: f32) -> Result<Diagram, String> {
     static LIGHT: OnceLock<Result<Renderer, String>> = OnceLock::new();
     static DARK: OnceLock<Result<Renderer, String>> = OnceLock::new();
@@ -21,7 +22,7 @@ pub fn render_png(source: &str, dark: bool, scale: f32) -> Result<Diagram, Strin
         .get_or_init(|| renderer(dark))
         .as_ref()?;
     let request = PngRequest {
-        svg: Default::default(),
+        svg: SvgRequest::default().with_background(merman::theme::Color::TRANSPARENT),
         options: RasterOptions::default().with_scale(scale).with_font_context(fonts()?.clone()),
     };
     let output = renderer

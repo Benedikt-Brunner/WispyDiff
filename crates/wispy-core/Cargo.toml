@@ -30,3 +30,5 @@ merman = { version = "0.12.3", default-features = false, features = ["all-diagra
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 wiremock = "0.6"
 tempfile = "3"
+# Reads back the diagrams the Mermaid tests draw.
+image = { version = "0.25", default-features = false, features = ["png"] }

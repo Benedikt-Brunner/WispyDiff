@@ -256,7 +256,11 @@ async fn a_mermaid_diagram_is_drawn_and_opens_in_the_viewer(cx: &mut TestAppCont
 
     click(&ui, cx, diagram.center());
     let image = viewer(&ui, cx, |v| v.image().clone());
-    assert!(matches!(image, ViewedImage::Local(_)), "{image:?}");
+    assert!(matches!(image, ViewedImage::Diagram(_)), "{image:?}");
+    // On a card of the window's background (its canvas is transparent), inside the stage's margin.
+    let shown = bounds(&ui, cx, |v| v.image_bounds());
+    let card = bounds(&ui, cx, |v| v.card_bounds().expect("a diagram sits on a card"));
+    assert!(card.contains(&shown.origin) && card.size.width > shown.size.width && card.size.height > shown.size.height, "{card:?} {shown:?}");
     ui.press(cx, "escape");
     assert_eq!(ui.app.read_with(cx, |a, _| a.overlay_kind()), Some("description"));
 
