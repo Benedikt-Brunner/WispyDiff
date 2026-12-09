@@ -1050,3 +1050,28 @@ async fn selected_lines_attach_to_the_next_question_in_any_conversation(cx: &mut
     });
     ui.close(cx).await;
 }
+
+// The assistant's window opens again where it was when it closed.
+#[gpui_kit::test]
+async fn detached_window_reopens_at_its_last_size(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    open(&ui, cx).await;
+    click_element(&ui, cx, "assistant-detach");
+    wait_all(cx, "assistant window", |cx| cx.windows().len() == 2).await;
+    let window = assistant_window(&ui, cx).unwrap();
+    gpui_kit::VisualTestContext::from_window(window, cx).simulate_resize(gpui_kit::size(px(700.), px(500.)));
+    frame_all(cx);
+    // Closed (here by docking it), then opened again.
+    click_in(cx, window, "assistant-dock");
+    wait_all(cx, "docked", |cx| cx.windows().len() == 1).await;
+    let saved = f.backend.prefs().get::<wispydiff::assistant_window::Placement>("assistant.windowPlacement").expect("placement remembered");
+    assert_eq!((saved.state.as_str(), saved.width, saved.height), ("windowed", 700., 500.));
+    click_element(&ui, cx, "assistant-detach");
+    wait_all(cx, "assistant window again", |cx| cx.windows().len() == 2).await;
+    let reopened = assistant_window(&ui, cx).unwrap();
+    let size = cx.update_window(reopened, |_, w, _| w.window_bounds().get_bounds().size).unwrap();
+    assert_eq!(size, gpui_kit::size(px(700.), px(500.)));
+    ui.close(cx).await;
+}
