@@ -568,11 +568,10 @@ fn backend_commands_and_jobs_from_a_non_tokio_executor() {
             provider: Provider::Claude,
             model: None,
             effort: None,
-            selection: None,
-            anchor: None,
             hidden: Vec::new(),
         }),
         None,
+        Vec::new(),
         "say:backend round trip".into(),
         move |event| {
             assistant_sender.send(event).unwrap();
@@ -600,6 +599,7 @@ fn backend_commands_and_jobs_from_a_non_tokio_executor() {
         Some(thread.id.clone()),
         None,
         None,
+        Vec::new(),
         "follow up".into(),
         |_| {},
     ))

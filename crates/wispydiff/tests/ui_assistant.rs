@@ -155,11 +155,18 @@ async fn selection_context_followup_and_gutter_markers(cx: &mut TestAppContext) 
         .as_ref()
         .is_some_and(|s| !s.is_empty())));
     open(&ui, cx).await;
+    // The selected lines are attached to the question, above its box.
+    let attached = panel(&ui, cx).read_with(cx, |p, _| p.attached.clone());
+    assert_eq!(attached.len(), 1);
+    assert_eq!(attached[0].0.path, "src/Module0/Service0.php");
+    // `a` again with the same lines doesn't attach them twice.
+    ui.focus_diff(cx);
+    ui.keys(cx, "a");
+    assert_eq!(panel(&ui, cx).read_with(cx, |p, _| p.attached.len()), 1);
     let thread = ask(&ui, cx, "Why does this threshold change?").await;
-    let selection = thread
-        .selection
-        .as_ref()
-        .expect("selected code is sent as context");
+    assert!(panel(&ui, cx).read_with(cx, |p, _| p.attached.is_empty()), "sent with the question");
+    assert_eq!(thread.messages[0].lines, [attached[0].0.clone()]);
+    let selection = thread.anchors.first().expect("selected code is sent as context");
     assert_eq!(selection.path, "src/Module0/Service0.php");
     assert_eq!(selection.pr_index, 1);
     assert!(selection.end_line >= selection.start_line);
@@ -985,4 +992,61 @@ async fn detached_window_follows_the_view_and_docks_back(cx: &mut TestAppContext
     wait_all(cx, "assistant window again", |cx| cx.windows().len() == 2).await;
     ui.close(cx).await;
     assert!(cx.update(|cx| cx.windows().is_empty()));
+}
+
+/// Selects two changed rows of the first file with the mouse.
+fn select_lines(ui: &Ui, cx: &mut TestAppContext, first: usize) {
+    let offsets = ui.changed_offsets(cx, 0);
+    ui.reveal_row(cx, 0, offsets[first]);
+    let from = ui.code_position(cx, 0, offsets[first], 0.);
+    let to = ui.code_position(cx, 0, offsets[first + 1], 8.);
+    cx.update_window(ui.window, |_, w, cx| gpui_kit::test::TestWindowExt::drag(w, from, to, cx)).unwrap();
+}
+
+// Selected code is attached to the next question, above its box: `a` keeps the last conversation
+// and adds the lines, they stay when another conversation is shown, and go with a follow-up.
+#[gpui_kit::test]
+async fn selected_lines_attach_to_the_next_question_in_any_conversation(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    open(&ui, cx).await;
+    let first = ask(&ui, cx, "First question").await;
+    select_lines(&ui, cx, 0);
+    open(&ui, cx).await;
+    assert_eq!(shown_thread(&ui, cx), Some(first.id.clone()), "the conversation stays");
+    let attached = panel(&ui, cx).read_with(cx, |p, _| p.attached.clone());
+    assert_eq!(attached.len(), 1);
+    // Other lines are added to them.
+    ui.focus_diff(cx);
+    select_lines(&ui, cx, 1);
+    ui.keys(cx, "a");
+    assert_eq!(panel(&ui, cx).read_with(cx, |p, _| p.attached.len()), 2);
+    // They stay with a new conversation and back in the first; × takes one off.
+    click_element(&ui, cx, "assistant-new");
+    assert_eq!(shown_thread(&ui, cx), None);
+    assert_eq!(panel(&ui, cx).read_with(cx, |p, _| p.attached.len()), 2);
+    let top = ui.diff(cx).read_with(cx, |d, _| d.list.viewport_bounds().top());
+    ui.click(cx, point(px(1110.), top + px(18.)));
+    ui.keys(cx, "down enter");
+    ui.wait(cx, "first conversation picked", |cx| shown_thread(&ui, cx) == Some(first.id.clone())).await;
+    assert_eq!(panel(&ui, cx).read_with(cx, |p, _| p.attached.len()), 2);
+    click_element(&ui, cx, "assistant-unattach-1");
+    assert_eq!(panel(&ui, cx).read_with(cx, |p, _| p.attached.clone()), attached);
+    // A follow-up takes them along.
+    ui.click(cx, point(px(1200.), px(792.)));
+    let followed = ask(&ui, cx, "And these lines?").await;
+    assert_eq!(followed.id, first.id);
+    assert_eq!(followed.messages[2].lines, [attached[0].0.clone()]);
+    let call = latest_call(&f);
+    assert!(args(&call).contains(&"--resume"));
+    let prompt = call["prompt"].as_str().unwrap();
+    assert!(prompt.starts_with("The question is about these lines of src/Module0/Service0.php (in #2"), "{prompt}");
+    assert!(prompt.ends_with("\nQuestion: And these lines?\n"), "{prompt}");
+    assert!(panel(&ui, cx).read_with(cx, |p, _| p.attached.is_empty()));
+    ui.diff(cx).read_with(cx, |d, cx| {
+        let a = &followed.anchors[0];
+        assert_eq!(assistant::marker_at(d, &a.path, a.head_start.unwrap(), cx), Some(first.id.clone()));
+    });
+    ui.close(cx).await;
 }

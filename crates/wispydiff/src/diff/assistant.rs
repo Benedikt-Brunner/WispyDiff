@@ -17,7 +17,7 @@ use gpui_kit::{
     anchored, deferred, div, px, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     KeyBinding, Render, ScrollHandle, SharedString, Subscription, Task, TestSupportExt, Window,
 };
-use wispy_core::assistant::{AssistantModel, AssistantEvent, CommentAction, CommentOutcome, Provider, Selection, Thread, ThreadAnchor};
+use wispy_core::assistant::{AskedLines, AssistantModel, AssistantEvent, CommentAction, CommentOutcome, Provider, Selection, Thread};
 use wispy_core::github::PullRequest;
 use wispy_core::service::NewThread;
 
@@ -52,25 +52,18 @@ fn provider_id(p: Provider) -> &'static str {
     }
 }
 
-/// What a new conversation is about.
-#[derive(Clone, Debug)]
-pub struct AskContext {
-    pub selection: Option<Selection>,
-    pub anchor: Option<ThreadAnchor>,
-    /// Shown when there's no selection, e.g. "#2–#3".
-    pub range_label: String,
-}
-
-impl AskContext {
-    pub fn none(range_label: String) -> Self {
-        AskContext { selection: None, anchor: None, range_label }
-    }
+/// "Service.php L12–18 · #2"
+fn lines_label(s: &Selection) -> String {
+    let file = s.path.rsplit('/').next().unwrap_or_default();
+    let lines = if s.start_line == s.end_line { format!("L{}", s.start_line) } else { format!("L{}–{}", s.start_line, s.end_line) };
+    format!("{file} {lines} · {}", s.pr_label)
 }
 
 /// The question being answered, the answer so far and what the assistant did to the drafts.
 pub(super) struct Pending {
     thread_id: Option<String>,
     question: String,
+    lines: Vec<Selection>,
     pub(super) text: String,
     comments: Vec<CommentOutcome>,
 }
@@ -138,7 +131,9 @@ pub struct AssistantPanel {
     hidden: Vec<String>,
     exists: HashMap<String, bool>,
     asked: HashSet<String>,
-    context: AskContext,
+    /// Lines attached to the next question (`a` with code selected), shown above the question box.
+    /// They stay when another conversation is shown, and go with the question.
+    pub attached: Vec<AskedLines>,
     pub active: Option<String>,
     note: Option<String>,
     pub threads: Vec<Thread>,
@@ -275,10 +270,10 @@ fn view_inputs(viewer: &DiffViewer) -> (String, usize, usize, Vec<String>, Vec<S
     (viewer.stack_id.clone(), viewer.lo, viewer.hi, files, hidden)
 }
 
-/// Opens (or re-targets) the panel on `context` / `thread`: a conversation about selected code
-/// starts a new one, otherwise it shows the last conversation about the PRs in view. Shown in the
-/// sidebar, or in the assistant's window when it's detached (returns whether it's in the sidebar).
-pub fn open(viewer: &mut DiffViewer, panel: &Entity<AssistantPanel>, context: AskContext, thread: Option<String>, window: &mut Window, cx: &mut Context<DiffViewer>) -> bool {
+/// Opens the panel on `thread`, or on the last conversation about the PRs in view; `lines` (the
+/// selected code) are attached to the next question. Shown in the sidebar, or in the assistant's
+/// window when it's detached (returns whether it's in the sidebar).
+pub fn open(viewer: &mut DiffViewer, panel: &Entity<AssistantPanel>, lines: Option<AskedLines>, thread: Option<String>, window: &mut Window, cx: &mut Context<DiffViewer>) -> bool {
     let repo = viewer.prs[0].base_repo.clone();
     viewer.session.update(cx, |s, _| s.assistant.open.insert(repo));
     let prs: Vec<u64> = viewer.prs.iter().map(|p| p.number).collect();
@@ -286,15 +281,18 @@ pub fn open(viewer: &mut DiffViewer, panel: &Entity<AssistantPanel>, context: As
     let docked = !detached(cx);
     panel.update(cx, |p, cx| {
         p.prs = prs;
-        p.context = context;
         p.resume = false;
+        if let Some(lines) = lines {
+            if !p.attached.iter().any(|(s, _)| *s == lines.0) {
+                p.attached.push(lines);
+            }
+        }
         if docked {
             p.rehome(window, false, cx);
             p.menus.close(window, cx);
         }
         match thread {
             Some(id) => p.show_thread(Some(id), cx),
-            None if p.context.selection.is_some() => p.show_thread(None, cx),
             None => {
                 // Again once the list is fresh (a newer conversation may be missing from it).
                 p.resume = true;
@@ -323,10 +321,11 @@ pub fn marker_at(viewer: &DiffViewer, path: &str, line: u32, cx: &App) -> Option
     let panel = viewer.session.read(cx).assistant.panels.get(repo)?;
     let files = &viewer.view.summary.files;
     panel.read(cx).threads.iter().find_map(|t| {
-        let a = t.selection.as_ref()?;
-        let (from, to) = (a.head_start?, a.head_end?);
-        let file = files.iter().find(|f| f.path == a.path || f.pr_paths.iter().any(|(_, p)| *p == a.path))?;
-        (file.path == path && line >= from && line <= to).then(|| t.id.clone())
+        t.asked_lines().find_map(|a| {
+            let (from, to) = (a.head_start?, a.head_end?);
+            let file = files.iter().find(|f| f.path == a.path || f.pr_paths.iter().any(|(_, p)| *p == a.path))?;
+            (file.path == path && line >= from && line <= to).then(|| t.id.clone())
+        })
     })
 }
 
@@ -367,7 +366,7 @@ impl AssistantPanel {
             hidden: Vec::new(),
             exists: HashMap::new(),
             asked: HashSet::new(),
-            context: AskContext::none(String::new()),
+            attached: Vec::new(),
             active: None,
             note: None,
             threads: Vec::new(),
@@ -491,8 +490,8 @@ impl AssistantPanel {
         self.files = files;
         self.hidden = hidden;
         if moved {
-            // Selected lines were left behind; a new conversation is about the PRs in view.
-            self.context = AskContext::none(range_label);
+            // The lines attached belong to the PRs left behind.
+            self.attached.clear();
         }
         if new_stack {
             self.resume = true;
@@ -660,13 +659,15 @@ impl AssistantPanel {
         let (provider, model, effort) = self.choice();
         let choice = (provider, (!model.is_empty()).then_some(model), (!effort.is_empty()).then_some(effort));
         self.picker_open = false;
-        self.ask(question, choice, cx);
+        let lines = std::mem::take(&mut self.attached);
+        self.ask(question, lines, choice, cx);
         self.question.update(cx, |q, cx| q.set_value(String::new(), window, cx));
     }
 
-    fn ask(&mut self, question: String, choice: (Provider, Option<String>, Option<String>), cx: &mut Context<Self>) {
+    fn ask(&mut self, question: String, lines: Vec<AskedLines>, choice: (Provider, Option<String>, Option<String>), cx: &mut Context<Self>) {
         let thread_id = self.active.clone();
-        self.pending = Some(Pending { thread_id: thread_id.clone(), question: question.clone(), text: String::new(), comments: Vec::new() });
+        let shown_lines = lines.iter().map(|(s, _)| s.clone()).collect();
+        self.pending = Some(Pending { thread_id: thread_id.clone(), question: question.clone(), lines: shown_lines, text: String::new(), comments: Vec::new() });
         // Files hidden by the filter are named to the assistant but their diff is left out.
         // A follow-up goes on with the model and effort chosen now (the agent stays).
         let retune = thread_id.as_ref().map(|_| (choice.1.clone(), choice.2.clone()));
@@ -674,12 +675,10 @@ impl AssistantPanel {
             provider: choice.0,
             model: choice.1,
             effort: choice.2,
-            selection: self.context.selection.clone(),
-            anchor: self.context.anchor.clone(),
             hidden: self.hidden.clone(),
         });
         let (tx, mut rx) = mpsc::unbounded::<AssistantEvent>();
-        let task = self.backend.ask_assistant(self.stack_id.clone(), self.lo, self.hi, thread_id, new_thread, retune, question, move |event| {
+        let task = self.backend.ask_assistant(self.stack_id.clone(), self.lo, self.hi, thread_id, new_thread, retune, lines, question, move |event| {
             let _ = tx.unbounded_send(event);
         });
         self._ask = Some(cx.spawn(async move |this, cx| {
@@ -765,7 +764,9 @@ impl AssistantPanel {
             return;
         }
         self.sign_in = None;
-        self.ask(last.text.clone(), (thread.provider, thread.model.clone(), thread.effort.clone()), cx);
+        // Its lines are marked in the gutter already.
+        let lines = last.lines.iter().map(|s| (s.clone(), None)).collect();
+        self.ask(last.text.clone(), lines, (thread.provider, thread.model.clone(), thread.effort.clone()), cx);
     }
 
     fn delete(&mut self, id: String, cx: &mut Context<Self>) {
@@ -1111,6 +1112,7 @@ impl Render for AssistantPanel {
                             .rounded(u(6.))
                             .when(m.role == "user", |d| d.bg(p.selection.opacity(0.5)))
                             .when(m.error, |d| d.text_color(p.del_fg))
+                            .when(!m.lines.is_empty(), |d| d.child(asked_lines(&m.lines, cx)))
                             .child(body)
                             .when(!m.comments.is_empty(), |d| d.child(self.comment_cards(&format!("{}-{i}", t.id), &m.comments, &opts, cx)))
                             .when(sign_in, |d| d.child(self.render_sign_in(t.provider, cx)))
@@ -1129,7 +1131,17 @@ impl Render for AssistantPanel {
                 .flex()
                 .flex_col()
                 .gap(u(8.))
-                .child(div().p(u(10.)).rounded(u(6.)).bg(p.selection.opacity(0.5)).child(plain_text("pending-question".into(), &pd.question, &opts)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(u(6.))
+                        .p(u(10.))
+                        .rounded(u(6.))
+                        .bg(p.selection.opacity(0.5))
+                        .when(!pd.lines.is_empty(), |d| d.child(asked_lines(&pd.lines, cx)))
+                        .child(plain_text("pending-question".into(), &pd.question, &opts)),
+                )
                 .child(
                     div()
                         .p(u(10.))
@@ -1140,13 +1152,11 @@ impl Render for AssistantPanel {
                         .when(!pd.comments.is_empty(), |d| d.child(self.comment_cards("pending", &pd.comments, &opts, cx))),
                 )
         });
-        let about = match &self.context.selection {
-            Some(s) => format!("{} L{}–{} · {}", s.path.rsplit('/').next().unwrap_or_default(), s.start_line, s.end_line, s.pr_label),
-            None => self.context.range_label.clone(),
-        };
-        let empty_hint = match &self.context.selection {
-            Some(s) => format!("Ask about {} L{}–{} ({}).", s.path.rsplit('/').next().unwrap_or_default(), s.start_line, s.end_line, s.pr_label),
-            None => format!("Ask about {}. Select code first to ask about specific lines.", self.context.range_label),
+        let about = self.view_label.clone();
+        let empty_hint = if self.attached.is_empty() {
+            format!("Ask about {}. Select code and press a to ask about specific lines.", self.view_label)
+        } else {
+            "Ask about the attached lines.".to_string()
         };
         let thread_options: Vec<(String, String)> = std::iter::once((String::new(), "New conversation".to_string()))
             .chain(self.threads.iter().map(|t| (t.id.clone(), t.messages.first().map(|m| m.text.chars().take(40).collect()).unwrap_or_else(|| "…".into()))))
@@ -1239,7 +1249,8 @@ impl Render for AssistantPanel {
                     .p(u(8.))
                     .border_t_1()
                     .border_color(p.border)
-                    .when(fresh, |d| d.child(div().text_size(u(11.)).text_color(p.fg_muted).child(about)))
+                    .when(fresh && self.attached.is_empty(), |d| d.child(div().text_size(u(11.)).text_color(p.fg_muted).child(about)))
+                    .when(!self.attached.is_empty(), |d| d.child(self.render_attached(cx)))
                     .child(self.render_composer(busy, cx)),
             );
         self.check_paths(cx);
@@ -1247,7 +1258,70 @@ impl Render for AssistantPanel {
     }
 }
 
+/// The lines a question was asked about, above it.
+fn asked_lines(lines: &[Selection], cx: &App) -> AnyElement {
+    let p = palette(cx).clone();
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(u(6.))
+        .text_size(u(11.))
+        .font_family(crate::ui::mono_family(cx))
+        .text_color(p.fg_muted)
+        .children(lines.iter().map(lines_label))
+        .into_any_element()
+}
+
 impl AssistantPanel {
+    /// The lines attached to the next question: each jumps to its lines, × takes it off.
+    fn render_attached(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx).clone();
+        div()
+            .id("assistant-attached")
+            .flex()
+            .flex_wrap()
+            .gap(u(6.))
+            .children(self.attached.iter().enumerate().map(|(i, (s, _))| {
+                let target = CodeRef { path: s.path.clone(), line: s.head_start, end: s.head_end.filter(|e| Some(*e) != s.head_start) };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(6.))
+                    .px(u(8.))
+                    .py(u(2.))
+                    .rounded(u(6.))
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.bg_elevated)
+                    .text_size(u(11.))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("assistant-lines-{i}")))
+                            .font_family(crate::ui::mono_family(cx))
+                            .cursor_pointer()
+                            .child(lines_label(s))
+                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(AssistantPanelEvent::OpenRef(target.clone())))),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("assistant-unattach-{i}")))
+                            .text_color(p.fg_muted)
+                            .cursor_pointer()
+                            .hover(|d| d.text_color(p.fg))
+                            .child("×")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if i < this.attached.len() {
+                                    this.attached.remove(i);
+                                }
+                                this.focus_question(window, cx);
+                                cx.notify();
+                            }))
+                            .test_support(),
+                    )
+            }))
+            .into_any_element()
+    }
+
     /// The question box as one card: the text, then the agent / model / effort chip and send.
     fn render_composer(&mut self, busy: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx).clone();

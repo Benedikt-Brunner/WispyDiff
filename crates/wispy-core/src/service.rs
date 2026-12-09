@@ -119,8 +119,6 @@ pub struct NewThread {
     pub provider: crate::assistant::Provider,
     pub model: Option<String>,
     pub effort: Option<String>,
-    pub selection: Option<crate::assistant::Selection>,
-    pub anchor: Option<crate::assistant::ThreadAnchor>,
     /// Paths hidden by the file filter: named apart in the prompt.
     #[serde(default)]
     pub hidden: Vec<String>,
@@ -782,8 +780,8 @@ impl PrService {
         self.cache.delete_assistant_thread(id)
     }
 
-    /// Asks a question: in `thread` (a follow-up, resuming its CLI session) or in a new thread
-    /// about `lo..=hi` (and `new.selection`, if any). The CLI runs read-only in a checkout of
+    /// Asks a question (about `lines`, if any): in `thread` (a follow-up, resuming its CLI
+    /// session) or in a new thread about `lo..=hi`. The CLI runs read-only in a checkout of
     /// the range head. `on_event` receives the streamed answer; the thread (with both messages)
     /// is stored either way. Blocking.
     /// Sets the model and effort a conversation's next turns use (None: the CLI's default). The
@@ -804,10 +802,11 @@ impl PrService {
         (lo, hi): (usize, usize),
         thread: Option<&str>,
         new: Option<NewThread>,
+        lines: &[crate::assistant::AskedLines],
         question: &str,
         on_event: impl FnMut(&crate::assistant::AssistantEvent) + Send,
     ) -> Result<crate::assistant::Thread> {
-        use crate::assistant::{byline, first_prompt, run, worktree, AssistantEvent, Ask, ChangedFile, Context, Message, Thread};
+        use crate::assistant::{byline, first_prompt, question_prompt, run, worktree, AssistantEvent, Ask, ChangedFile, Context, Message, Thread};
         let (lo, hi) = (lo.min(hi), hi.min(snapshot.len() - 1));
         let existing = match thread {
             Some(id) => Some(self.cache.assistant_thread(id)?.ok_or_else(|| crate::Error::Assistant("thread not found".into()))?),
@@ -853,7 +852,6 @@ impl PrService {
                     authors,
                     others: others.collect(),
                     files,
-                    selection: new.selection,
                     hidden: new.hidden,
                 };
                 let thread = Thread {
@@ -864,7 +862,8 @@ impl PrService {
                     model: new.model,
                     effort: new.effort,
                     session: None,
-                    selection: new.anchor,
+                    selection: None,
+                    anchors: Vec::new(),
                     messages: Vec::new(),
                     created_at: now(),
                     unsent_context: None,
@@ -875,11 +874,17 @@ impl PrService {
         };
         // Follow-ups resume the CLI session, which already has the context.
         let context = context.or_else(|| thread.unsent_context.take());
+        let selections: Vec<crate::assistant::Selection> = lines.iter().map(|(s, _)| s.clone()).collect();
         let prompt = match (&thread.session, &context) {
-            (None, Some(context)) => first_prompt(context, question),
-            _ => question.to_string(),
+            (None, Some(context)) => first_prompt(context, &selections, question),
+            _ => question_prompt(&selections, question),
         };
-        thread.messages.push(Message { role: "user".into(), text: question.to_string(), at: now(), error: false, sign_in: false, comments: Vec::new() });
+        for anchor in lines.iter().filter_map(|(_, a)| a.clone()) {
+            if !thread.asked_lines().any(|a| *a == anchor) {
+                thread.anchors.push(anchor);
+            }
+        }
+        thread.messages.push(Message { role: "user".into(), text: question.to_string(), at: now(), error: false, sign_in: false, comments: Vec::new(), lines: selections });
 
         // The review tools are served while the CLI answers; what they change is streamed too.
         let forward = std::sync::Mutex::new(on_event);
@@ -919,7 +924,7 @@ impl PrService {
             Err(err) => (err.to_string(), true),
         };
         let sign_in = error && crate::assistant::needs_sign_in(thread.provider, &text);
-        thread.messages.push(Message { role: "assistant".into(), text, at: now(), error, sign_in, comments });
+        thread.messages.push(Message { role: "assistant".into(), text, at: now(), error, sign_in, comments, lines: Vec::new() });
         self.cache.put_assistant_thread(&thread)?;
         Ok(thread)
     }

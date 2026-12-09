@@ -68,10 +68,10 @@ fn adds_the_assistants_comments_on_the_prs_their_lines_belong_to_then_edits_them
         add("README.md", Some((1, 1)), "not in the diff"),
         add("src/Order.php", Some((5, 4)), "backwards"),
     ]);
-    let new = NewThread { provider: Provider::Claude, model: None, effort: None, selection: None, anchor: None, hidden: vec![] };
+    let new = NewThread { provider: Provider::Claude, model: None, effort: None, hidden: vec![] };
     let mut streamed = Vec::new();
     let thread = service
-        .ask(&snapshot, (0, 1), None, Some(new), &format!("tools:{steps}"), |event| {
+        .ask(&snapshot, (0, 1), None, Some(new), &[], &format!("tools:{steps}"), |event| {
             if let AssistantEvent::Comment { outcome } = event {
                 streamed.push(outcome.clone());
             }
@@ -124,7 +124,7 @@ fn adds_the_assistants_comments_on_the_prs_their_lines_belong_to_then_edits_them
         )
         .unwrap();
     let steps = json!([["edit_draft", { "ref": "d5", "body": "the whole file, really" }], ["list_drafts", {}]]);
-    let followed = service.ask(&snapshot, (0, 1), Some(&thread.id), None, &format!("tools:{steps}"), |_| {}).unwrap();
+    let followed = service.ask(&snapshot, (0, 1), Some(&thread.id), None, &[], &format!("tools:{steps}"), |_| {}).unwrap();
     let answer = &followed.messages.last().unwrap().text;
     assert!(answer.starts_with("edit_draft: Updated d5.\nlist_drafts: The review's draft comments (not posted yet), by ref:\n"), "{answer}");
     assert!(answer.contains("\n[d1] src/Order.php L2 in #1 — by you:\n> on #1's line\n"), "{answer}");
@@ -142,7 +142,7 @@ fn adds_the_assistants_comments_on_the_prs_their_lines_belong_to_then_edits_them
         ["edit_draft", { "ref": "d9", "body": "who?" }],
     ]);
     let turn = std::thread::scope(|s| {
-        let turn = s.spawn(|| service.ask(&snapshot, (0, 1), Some(&thread.id), None, &format!("tools:{steps}"), |_| {}).unwrap());
+        let turn = s.spawn(|| service.ask(&snapshot, (0, 1), Some(&thread.id), None, &[], &format!("tools:{steps}"), |_| {}).unwrap());
         while last_prompt(log.path()) != format!("tools:{steps}") {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -170,7 +170,7 @@ fn adds_the_assistants_comments_on_the_prs_their_lines_belong_to_then_edits_them
 
     // Once listed again, the reviewer's change can be edited; refs stay (d3 is gone for good).
     let steps = json!([["delete_draft", { "ref": "d3" }], ["edit_draft", { "ref": "d2", "body": "both of us" }], ["list_drafts", {}], ["edit_draft", { "ref": "d2", "body": "both of us" }]]);
-    service.ask(&snapshot, (0, 1), Some(&thread.id), None, &format!("tools:{steps}"), |_| {}).unwrap();
+    service.ask(&snapshot, (0, 1), Some(&thread.id), None, &[], &format!("tools:{steps}"), |_| {}).unwrap();
     let thread = service.assistant_threads(&snapshot).unwrap().into_iter().find(|t| t.id == thread.id).unwrap();
     let answer = &thread.messages.last().unwrap().text;
     assert!(answer.starts_with("delete_draft: error: d3 is no longer a draft\n"), "{answer}");
@@ -179,9 +179,9 @@ fn adds_the_assistants_comments_on_the_prs_their_lines_belong_to_then_edits_them
     assert!(answer.ends_with("\nedit_draft: Updated d2."), "{answer}");
 
     // Codex gets the same tools (through its `-c mcp_servers.wispy=…` and the token variable).
-    let new = NewThread { provider: Provider::Codex, model: None, effort: None, selection: None, anchor: None, hidden: vec![] };
+    let new = NewThread { provider: Provider::Codex, model: None, effort: None, hidden: vec![] };
     let steps = json!([["add_draft_comment", { "path": "src/Order.php", "start_line": 6, "body": "Why D2?" }]]);
-    let codex = service.ask(&snapshot, (0, 1), None, Some(new), &format!("tools:{steps}"), |_| {}).unwrap();
+    let codex = service.ask(&snapshot, (0, 1), None, Some(new), &[], &format!("tools:{steps}"), |_| {}).unwrap();
     assert_eq!(codex.messages.last().unwrap().text, "add_draft_comment: Added draft d1 on src/Order.php L6 in #2.");
     assert!(service.shown_drafts(&snapshot).unwrap().iter().any(|d| d.draft.body == "Why D2?"));
 }
