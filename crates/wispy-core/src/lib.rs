@@ -15,6 +15,7 @@ pub mod images;
 pub mod indent;
 pub mod mcp;
 pub mod mechanical;
+pub mod mermaid;
 pub mod merge;
 pub mod inbox;
 pub mod model;

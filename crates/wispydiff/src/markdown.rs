@@ -241,6 +241,7 @@ impl Node {
     }
     fn special(&self) -> bool {
         matches!(self.tag(), "details" | "pre" | "hr")
+            || self.mermaid().is_some()
             || self.suggestion_box()
             || self.images_only()
             || self.children().iter().any(Node::special)
@@ -273,6 +274,22 @@ impl Node {
                     || n.tag() == "br"
                     || matches!(n, Node::Text(t) if t.trim().is_empty())
             })
+    }
+    /// A Mermaid diagram's source: GitHub's `<section data-type="mermaid">` (its source in a `<pre
+    /// lang="mermaid">`, which GitHub's script replaces by the drawing), a bare `<pre lang="mermaid">`,
+    /// or a ```` ```mermaid ```` block as we render Markdown (drafts, assistant answers).
+    fn mermaid(&self) -> Option<String> {
+        let pre = match self.tag() {
+            "section" if self.attr("data-type") == Some("mermaid") => self.descendant("pre")?,
+            "pre" => self,
+            _ => return None,
+        };
+        let code = pre.children().iter().find(|n| n.tag() == "code");
+        let mermaid = pre.attr("lang") == Some("mermaid")
+            || code
+                .and_then(|n| n.attr("class"))
+                .is_some_and(|c| c.split_whitespace().any(|c| c == "language-mermaid"));
+        mermaid.then(|| pre.text())
     }
     fn descendant(&self, tag: &str) -> Option<&Node> {
         if self.tag() == tag {
@@ -450,6 +467,12 @@ enum Block {
         key: String,
         images: Vec<ImageItem>,
     },
+    /// A Mermaid diagram, drawn; its source as a code block until then (or if it can't be).
+    Mermaid {
+        key: String,
+        source: String,
+        code: Box<Block>,
+    },
 }
 struct ImageItem {
     /// `http(s)` or `wispy-image:`.
@@ -505,6 +528,11 @@ fn partition(nodes: &[Node], parent: &str, structural: bool) -> Vec<Block> {
         flush(&mut pending, &mut blocks, format!("{key}/before"));
         let children = node.children();
         blocks.push(match node.tag() {
+            _ if node.mermaid().is_some() => {
+                let source = node.mermaid().unwrap_or_default();
+                let pre = if node.tag() == "pre" { node } else { node.descendant("pre").unwrap_or(node) };
+                Block::Mermaid { code: Box::new(code_block(pre, format!("{key}/source"), false)), source, key }
+            }
             tag if node.images_only() => {
                 let images = Block::Images {
                     key: format!("{key}/images"),
@@ -1153,6 +1181,7 @@ fn render_block(
                 render_image(format!("{key}/{i}"), image, 1. / images.len() as f32, &opts, window, cx)
             }))
             .into_any_element(),
+        Block::Mermaid { key, source, code } => render_mermaid(key, source, code, state, window, cx),
         Block::Container { tag, key, children } => {
             let table = matches!(tag.as_str(), "table" | "thead" | "tbody" | "tr");
             let mut root = div()
@@ -1268,6 +1297,104 @@ fn render_image(id: String, image: &ImageItem, share: f32, opts: &RenderOptions,
             _ => {}
         })
         .child(img(source).size_full())
+        .into_any_element()
+}
+
+/// Draws Mermaid diagrams off the UI thread (`wispy_core::mermaid`), once per source and theme.
+pub enum MermaidLoader {}
+
+/// A diagram drawn, at twice its size for sharp edges; `width`/`height`: its own size.
+#[derive(Clone)]
+pub struct MermaidDiagram {
+    pub image: Arc<Image>,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl gpui_kit::Asset for MermaidLoader {
+    /// The diagram's source, and whether the window is dark.
+    type Source = (String, bool);
+    type Output = Result<MermaidDiagram, SharedString>;
+    fn load(source: Self::Source, _: &mut App) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
+        async move {
+            let (source, dark) = source;
+            let diagram = wispy_core::mermaid::render_png(&source, dark, 2.)?;
+            Ok(MermaidDiagram {
+                image: Arc::new(Image::from_bytes(gpui_kit::ImageFormat::Png, diagram.png)),
+                width: diagram.width,
+                height: diagram.height,
+            })
+        }
+    }
+}
+
+/// The diagram as big as its own size (or the room there is) allows, centred, opening in the
+/// viewer on a click. Until it's drawn, its source; if it can't be, its source and why.
+fn render_mermaid(
+    key: &str,
+    source: &str,
+    code: &Block,
+    state: &Entity<Renderer>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    use gpui_kit::{img, ImageSource};
+    let asset = (source.to_string(), cx.theme().mode.is_dark());
+    let drawn = window.get_asset::<MermaidLoader>(&asset, cx);
+    // Drawn, then decoded: GPUI tells neither to rich text (see `render_image`).
+    let lookup = asset.clone();
+    let loaded: LoadImage = Rc::new(move |window, cx| match window.get_asset::<MermaidLoader>(&lookup, cx)? {
+        Ok(diagram) => diagram.image.get_render_image(window, cx).map(Ok),
+        Err(_) => Some(Err(())),
+    });
+    let ready = loaded(window, cx);
+    if ready.is_none() {
+        redraw_when_loaded(format!("mermaid:{}:{source}", asset.1), loaded, window, cx);
+    }
+    let diagram = match (drawn, ready) {
+        (Some(Ok(diagram)), Some(Ok(_))) => diagram,
+        (Some(Err(reason)), _) => {
+            return div()
+                .id(SharedString::from(key.to_string()))
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(SharedString::from(format!("Couldn't draw this Mermaid diagram: {reason}"))),
+                )
+                .child(render_block(code, state, window, cx))
+                .into_any_element();
+        }
+        _ => return render_block(code, state, window, cx),
+    };
+    let opts = state.read(cx).opts.clone();
+    let (open_image, image) = (opts.on_open_image.clone(), diagram.image.clone());
+    div()
+        .id(SharedString::from(key.to_string()))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .id(SharedString::from(format!("{key}/diagram")))
+                .debug_selector(|| "mermaid-diagram".into())
+                .w_full()
+                .min_w_0()
+                .max_w(px(diagram.width))
+                .aspect_ratio(diagram.width / diagram.height)
+                .when(open_image.is_some(), |d| d.cursor_pointer())
+                .on_click(move |_, window, cx| {
+                    if let Some(open) = &open_image {
+                        open(ViewedImage::Diagram(image.clone()), window, cx);
+                    }
+                })
+                .child(img(ImageSource::Image(diagram.image)).size_full()),
+        )
         .into_any_element()
 }
 
@@ -1696,6 +1823,45 @@ mod tests {
             r#"<a href="file:///a.png">a</a>"#,
         ] {
             assert!(!rendered(other, &options()).contains("<img"), "{other}");
+        }
+    }
+
+    #[test]
+    fn mermaid_blocks_become_diagrams_however_they_come() {
+        // As GitHub's API renders a ```mermaid block (its spinner and all).
+        let github = r#"<p>Before</p>
+<section class="js-render-needs-enrichment render-needs-enrichment position-relative" data-identity="e9" data-host="https://viewscreen.githubusercontent.com" data-src="https://viewscreen.githubusercontent.com/markdown/mermaid?docs_host=https%3A%2F%2Fdocs.github.com" data-type="mermaid" aria-label="mermaid rendered output container">
+  <div class="js-render-enrichment-target" data-json="{&quot;data&quot;:&quot;graph TD\n  A --&gt; B\n&quot;}" data-plain="graph TD
+  A --&gt; B
+" dir="auto">
+    <div class="render-plaintext-hidden" dir="auto">
+      <pre lang="mermaid" aria-label="Raw mermaid code" class="notranslate">graph TD
+  A --&gt; B
+</pre>
+    </div>
+  </div>
+  <span class="js-render-enrichment-loader d-flex" role="presentation"><span><svg width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7"></circle></svg><span class="sr-only">Loading</span></span></span>
+</section>
+<p>After</p>"#;
+        let blocks = Plan::parse(github, Format::Html).blocks;
+        let [Block::Rich(_), Block::Mermaid { source, code, .. }, Block::Rich(after)] = &blocks[..] else {
+            panic!("{}", blocks.len())
+        };
+        assert_eq!(source, "graph TD\n  A --> B\n");
+        assert!(matches!(&**code, Block::Code { source, suggestion: false, .. } if source.contains("A --> B")), "its source until drawn");
+        assert_eq!(after.render(&options()).trim(), "<p>After</p>", "nothing of the section is left over");
+        // A bare `<pre lang="mermaid">`, and our own Markdown (drafts, assistant answers).
+        for (source, format) in [
+            ("<pre lang=\"mermaid\">pie\n  \"a\" : 1\n</pre>", Format::Html),
+            ("```mermaid\npie\n  \"a\" : 1\n```\n", Format::Markdown { breaks: true }),
+        ] {
+            let blocks = Plan::parse(source, format).blocks;
+            assert!(matches!(&blocks[..], [Block::Mermaid { source, .. }] if source == "pie\n  \"a\" : 1\n"), "{source}");
+        }
+        // Other code stays code.
+        for other in ["```rust\nfn main() {}\n```\n", "```\ngraph TD\n```\n"] {
+            let blocks = Plan::parse(other, Format::Markdown { breaks: true }).blocks;
+            assert!(matches!(&blocks[..], [Block::Code { .. }]), "{other}");
         }
     }
 

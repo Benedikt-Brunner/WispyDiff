@@ -39,13 +39,16 @@ pub enum ViewedImage {
     Remote(SharedString),
     /// A pasted image in a draft (not uploaded yet).
     Local(Arc<Image>),
+    /// A Mermaid diagram as the app drew it. Its canvas is transparent, made for the window's
+    /// background: the viewer shows it on that (its dark text would vanish on the dark stage).
+    Diagram(Arc<Image>),
 }
 
 impl ViewedImage {
     pub fn url(&self) -> Option<&str> {
         match self {
             ViewedImage::Remote(url) => Some(url),
-            ViewedImage::Local(_) => None,
+            ViewedImage::Local(_) | ViewedImage::Diagram(_) => None,
         }
     }
 }
@@ -78,6 +81,8 @@ pub struct ImageViewer {
     enlarges: Rc<Cell<bool>>,
     /// Where the image and the scrubber were painted last frame (for clicks).
     painted: Rc<Cell<Bounds<Pixels>>>,
+    /// The card under a diagram, as last painted.
+    card: Rc<Cell<Option<Bounds<Pixels>>>>,
     track: Rc<Cell<Bounds<Pixels>>>,
     /// Dragging the scrubber; whether it was playing before.
     scrubbing: Option<bool>,
@@ -111,6 +116,7 @@ impl ImageViewer {
             original: false,
             enlarges: Rc::default(),
             painted: Rc::default(),
+            card: Rc::default(),
             track: Rc::default(),
             scrubbing: None,
         }
@@ -151,6 +157,11 @@ impl ImageViewer {
         self.painted.get()
     }
 
+    /// The card under a diagram as last painted (None: not a diagram).
+    pub fn card_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.card.get()
+    }
+
     // ---------- playback ----------
 
     fn load(&self, window: &mut Window, cx: &mut App) -> Load {
@@ -160,7 +171,7 @@ impl ImageViewer {
                 Some(Err(_)) => return Load::Failed,
                 Some(Ok(data)) => data,
             },
-            ViewedImage::Local(image) => match image.clone().use_render_image(window, cx) {
+            ViewedImage::Local(image) | ViewedImage::Diagram(image) => match image.clone().use_render_image(window, cx) {
                 None => return Load::Loading,
                 Some(data) => data,
             },
@@ -305,10 +316,15 @@ impl Render for ImageViewer {
                 let (original, viewer) = (self.original, cx.entity().downgrade());
                 let natural = data.size(frame);
                 let natural = size(px(natural.width.0 as f32), px(natural.height.0 as f32));
+                // A diagram sits on a card of the window's background, this far around it.
+                let card = matches!(self.image, ViewedImage::Diagram(_)).then_some(p.bg_elevated);
+                let card_painted = self.card.clone();
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, cx| {
-                        let fill = (bounds.size.width / natural.width).min(bounds.size.height / natural.height);
+                        let margin = if card.is_some() { u(24.).to_pixels(window.rem_size()) } else { px(0.) };
+                        let room = size(bounds.size.width - margin * 2., bounds.size.height - margin * 2.);
+                        let fill = (room.width / natural.width).min(room.height / natural.height).max(0.);
                         // Whether its own size is on offer shows in the next frame (the window's size is only known now).
                         if (fill > 1.) != enlarges.get() {
                             enlarges.set(fill > 1.);
@@ -321,6 +337,11 @@ impl Render for ImageViewer {
                         let at = point(bounds.center().x - shown.width / 2., bounds.center().y - shown.height / 2.);
                         let shown = Bounds::new(at, shown);
                         painted.set(shown);
+                        if let Some(color) = card {
+                            let radius = u(10.).to_pixels(window.rem_size());
+                            window.paint_quad(gpui_kit::fill(shown.dilate(margin), color).corner_radii(radius));
+                        }
+                        card_painted.set(card.map(|_| shown.dilate(margin)));
                         let _ = window.paint_image(shown, shown, Corners::default(), data, frame, false);
                     },
                 )
