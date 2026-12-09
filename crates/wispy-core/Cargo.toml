@@ -24,6 +24,7 @@ tree-sitter-yaml = "0.7"
 tree-sitter-sequel = "0.3"
 tree-sitter-html = "0.23"
 tree-sitter-css = "0.25"
+merman = { version = "0.12.3", default-features = false, features = ["all-diagrams", "png", "system-fonts", "bundled-fonts", "layout-dagre", "layout-cytoscape"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -210,3 +210,56 @@ async fn every_image_opens_wherever_it_is(cx: &mut TestAppContext) {
     drop(backend);
     ui.close(cx).await;
 }
+
+/// A ```mermaid block, as GitHub's API renders it: its source, which GitHub's own script draws.
+const MERMAID: &str = r#"<p dir="auto">The flow:</p>
+<section class="js-render-needs-enrichment render-needs-enrichment position-relative" data-identity="e94b824c" data-host="https://viewscreen.githubusercontent.com" data-src="https://viewscreen.githubusercontent.com/markdown/mermaid?docs_host=https%3A%2F%2Fdocs.github.com" data-type="mermaid" aria-label="mermaid rendered output container">
+  <div class="js-render-enrichment-target" data-json="{&quot;data&quot;:&quot;flowchart TD\n  A[Start] --&gt; B{Ok?}\n  B --&gt;|yes| C[Ship]\n&quot;}" data-plain="flowchart TD
+  A[Start] --&gt; B{Ok?}
+  B --&gt;|yes| C[Ship]
+" dir="auto">
+    <div class="render-plaintext-hidden" dir="auto">
+      <pre lang="mermaid" aria-label="Raw mermaid code" class="notranslate">flowchart TD
+  A[Start] --&gt; B{Ok?}
+  B --&gt;|yes| C[Ship]
+</pre>
+    </div>
+  </div>
+  <span class="js-render-enrichment-loader d-flex flex-justify-center flex-items-center width-full" style="min-height:100px" role="presentation"><span class="sr-only">Loading</span></span>
+</section>"#;
+
+/// GitHub draws Mermaid blocks with a script the API leaves out; the app draws them itself.
+#[gpui_kit::test]
+async fn a_mermaid_diagram_is_drawn_and_opens_in_the_viewer(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let backend = Backend::with_github(fixture.data.path().into(), fixture.api(), "fixture-token".into());
+    let ui = Ui::new(backend.clone(), cx);
+    ui.home(cx).await;
+    let pr = DescribedPr { label: "wispy/fixture#1".into(), title: "Diagram".into(), author: "octocat".into(), url: String::new(), body_html: MERMAID.into(), color: None, auto_merge: false, branches: String::new(), stats: None };
+    cx.update_window(ui.window, |_, window, cx| ui.app.update(cx, |app, cx| app.show_description(vec![pr], 0, window, cx))).unwrap();
+
+    // Drawn off the UI thread, then shown in the source's place.
+    let mut diagram = None;
+    for _ in 0..200 {
+        ui.frame(cx);
+        cx.run_until_parked();
+        diagram = VisualTestContext::from_window(ui.window, cx).debug_bounds("mermaid-diagram");
+        if diagram.is_some() {
+            break;
+        }
+        cx.background_executor.timer(std::time::Duration::from_millis(50)).await;
+    }
+    let diagram = diagram.expect("the diagram is drawn");
+    // At its own size (a narrow, tall flowchart), not stretched to the modal's width.
+    assert!(diagram.size.height > diagram.size.width, "{diagram:?}");
+    assert!(diagram.size.width > px(100.) && diagram.size.width < px(400.), "{diagram:?}");
+
+    click(&ui, cx, diagram.center());
+    let image = viewer(&ui, cx, |v| v.image().clone());
+    assert!(matches!(image, ViewedImage::Local(_)), "{image:?}");
+    ui.press(cx, "escape");
+    assert_eq!(ui.app.read_with(cx, |a, _| a.overlay_kind()), Some("description"));
+
+    drop(backend);
+    ui.close(cx).await;
+}
