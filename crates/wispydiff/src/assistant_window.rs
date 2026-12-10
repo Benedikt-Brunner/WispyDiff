@@ -182,7 +182,7 @@ impl Render for AssistantWindow {
             .bg(p.bg_sidebar)
             .text_color(p.fg)
             .font_family(crate::ui::sans_family(cx))
-            .child(TitleBar::new().child(div().flex().items_center().px(u(8.)).text_size(u(12.)).text_color(p.fg_muted).child(title)))
+            .child(crate::ui::title_bar(div().flex().items_center().px(u(8.)).text_size(u(12.)).text_color(p.fg_muted).child(title)))
             .child(match &self.panel {
                 Some(panel) => div().flex_1().min_h(px(0.)).flex().flex_col().child(panel.clone()).into_any_element(),
                 None => div()

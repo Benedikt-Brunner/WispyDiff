@@ -290,6 +290,16 @@ pub fn wordmark(height: f32, color: Hsla) -> impl IntoElement {
     svg().path("wispy/wordmark.svg").h(u(height)).w(u(height * 4.4)).text_color(color)
 }
 
+/// The window's title bar with `child` in it. A press on it starts no text selection: the window
+/// manager takes the drag that moves the window, so the window never sees the button go up and
+/// the selection would follow the pointer over the window's text afterwards.
+pub fn title_bar(child: impl IntoElement) -> Div {
+    div()
+        .flex_shrink_0()
+        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| gpui_kit::base::GlobalState::suppress_text_selection(cx))
+        .child(gpui_kit::component::TitleBar::new().child(child))
+}
+
 /// A dimmed backdrop over the window, closing on a click outside its child.
 pub fn backdrop(child: impl IntoElement, on_close: impl Fn(&mut Window, &mut App) + 'static, cx: &App) -> AnyElement {
     let p = palette(cx);
