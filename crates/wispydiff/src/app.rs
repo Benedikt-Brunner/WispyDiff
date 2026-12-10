@@ -4,7 +4,6 @@
 
 use std::time::Duration;
 
-use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     anchored, canvas, deferred, div, px, App, Context, DispatchPhase, Entity, FocusHandle, Focusable, FontWeight,
@@ -1187,7 +1186,7 @@ impl Render for WispyApp {
             .bg(p.bg)
             .text_color(p.fg)
             .font_family(crate::ui::sans_family(cx))
-            .child(TitleBar::new().child(header))
+            .child(crate::ui::title_bar(header))
             .children(stack_bar)
             .child(content)
             .child(wheel)

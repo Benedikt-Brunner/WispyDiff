@@ -994,6 +994,31 @@ async fn detached_window_follows_the_view_and_docks_back(cx: &mut TestAppContext
     assert!(cx.update(|cx| cx.windows().is_empty()));
 }
 
+// Dragging the assistant's window by its title bar moves the window; it doesn't start selecting
+// the conversation's text. The window manager takes the drag (`start_window_move`), so the
+// window never sees the button go up; the pointer then just moves over the conversation. (The
+// test platform can't move windows: the press is followed straight by the pointer elsewhere.)
+#[gpui_kit::test]
+async fn dragging_the_title_bar_selects_no_text(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    open(&ui, cx).await;
+    ask(&ui, cx, "First question").await;
+    click_element(&ui, cx, "assistant-detach");
+    wait_all(cx, "assistant window", |cx| assistant_window(&ui, cx).is_some() && cx.windows().len() == 2).await;
+    let window = assistant_window(&ui, cx).unwrap();
+    let mut v = gpui_kit::VisualTestContext::from_window(window, cx);
+    v.simulate_mouse_down(point(px(300.), px(12.)), gpui_kit::MouseButton::Left, Default::default());
+    for y in (40..800).step_by(8) {
+        v.simulate_mouse_move(point(px(60.), px(y as f32)), None, Default::default());
+    }
+    frame_all(cx);
+    let selected = cx.update_window(window, |_, w, cx| gpui_kit::base::TextSelection::selected_text(w, cx)).unwrap();
+    assert_eq!(selected, "", "no text is selected after moving the window");
+    ui.close(cx).await;
+}
+
 /// Selects two changed rows of the first file with the mouse.
 fn select_lines(ui: &Ui, cx: &mut TestAppContext, first: usize) {
     let offsets = ui.changed_offsets(cx, 0);
