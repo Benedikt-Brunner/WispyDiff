@@ -155,11 +155,18 @@ async fn selection_context_followup_and_gutter_markers(cx: &mut TestAppContext) 
         .as_ref()
         .is_some_and(|s| !s.is_empty())));
     open(&ui, cx).await;
+    // The selected lines are attached to the question, above its box.
+    let attached = panel(&ui, cx).read_with(cx, |p, _| p.attached.clone());
+    assert_eq!(attached.len(), 1);
+    assert_eq!(attached[0].0.path, "src/Module0/Service0.php");
+    // `a` again with the same lines doesn't attach them twice.
+    ui.focus_diff(cx);
+    ui.keys(cx, "a");
+    assert_eq!(panel(&ui, cx).read_with(cx, |p, _| p.attached.len()), 1);
     let thread = ask(&ui, cx, "Why does this threshold change?").await;
-    let selection = thread
-        .selection
-        .as_ref()
-        .expect("selected code is sent as context");
+    assert!(panel(&ui, cx).read_with(cx, |p, _| p.attached.is_empty()), "sent with the question");
+    assert_eq!(thread.messages[0].lines, [attached[0].0.clone()]);
+    let selection = thread.anchors.first().expect("selected code is sent as context");
     assert_eq!(selection.path, "src/Module0/Service0.php");
     assert_eq!(selection.pr_index, 1);
     assert!(selection.end_line >= selection.start_line);
@@ -860,5 +867,211 @@ async fn answer_references_ranges_bare_absolute_outside_hidden_and_wrapped_jump(
         ui.keys(cx, "escape");
         assert!(ui.diff(cx).read_with(cx, |d, _| d.file_view.is_none()));
     }
+    ui.close(cx).await;
+}
+
+/// The repo's panel, wherever it's shown (sidebar or its own window).
+fn repo_panel(ui: &Ui, cx: &impl AppContext) -> Entity<AssistantPanel> {
+    ui.session.read_with(cx, |s, _| s.assistant.current().unwrap())
+}
+fn shown_thread(ui: &Ui, cx: &impl AppContext) -> Option<String> {
+    repo_panel(ui, cx).read_with(cx, |p, _| p.active.clone())
+}
+fn assistant_window(ui: &Ui, cx: &impl AppContext) -> Option<gpui_kit::AnyWindowHandle> {
+    ui.session.read_with(cx, |s, _| s.assistant.window)
+}
+/// Draws a frame of every window (the main one and the assistant's).
+fn frame_all(cx: &mut TestAppContext) {
+    for window in cx.update(|cx| cx.windows()) {
+        let _ = cx.update_window(window, |_, w, cx| gpui_kit::test::TestWindowExt::render_frame(w, cx));
+    }
+}
+async fn wait_all(cx: &mut TestAppContext, label: &str, mut predicate: impl FnMut(&gpui_kit::App) -> bool) {
+    let start = std::time::Instant::now();
+    loop {
+        frame_all(cx);
+        if cx.update(|cx| predicate(cx)) {
+            return;
+        }
+        assert!(start.elapsed() < TIMEOUT, "timed out: {label}");
+        cx.executor().timer(std::time::Duration::from_millis(10)).await;
+    }
+}
+fn click_in(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, id: &str) {
+    frame_all(cx);
+    let shown = cx.update_window(window, |_, w, _| gpui_kit::base::test_support::snapshots(w)).unwrap();
+    let element = shown
+        .iter()
+        .find(|s| s.visible() && s.path().last() == Some(&gpui_kit::ElementId::Name(id.to_string().into())))
+        .unwrap_or_else(|| panic!("element {id} is visible"));
+    let mut v = gpui_kit::VisualTestContext::from_window(window, cx);
+    v.simulate_click(element.bounds().center(), Default::default());
+    frame_all(cx);
+}
+/// Moves the view to the next / previous PR of the stack and waits for the panel to follow.
+async fn step_pr(ui: &Ui, cx: &mut TestAppContext, keys: &str, number: u64) {
+    ui.focus_diff(cx);
+    ui.keys(cx, keys);
+    wait_all(cx, "view on the next PR", |cx| repo_panel(ui, cx).read(cx).view_prs() == [number]).await;
+}
+
+// Opening the assistant again shows the last conversation about the PR in view (not a new one),
+// and moving to another PR shows that PR's last conversation.
+#[gpui_kit::test]
+async fn reopening_shows_the_last_conversation_of_the_pr_in_view(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    open(&ui, cx).await;
+    let first = ask(&ui, cx, "First question").await;
+    ui.keys(cx, "escape");
+    assert!(ui.diff(cx).read_with(cx, |d, _| d.assistant.is_none()));
+    open(&ui, cx).await;
+    assert_eq!(shown_thread(&ui, cx), Some(first.id.clone()));
+    // Another PR: no conversation about it yet.
+    step_pr(&ui, cx, "tab", 3).await;
+    assert_eq!(shown_thread(&ui, cx), None);
+    ui.click(cx, point(px(1200.), px(792.)));
+    let third = ask(&ui, cx, "About the third").await;
+    assert_ne!(third.id, first.id);
+    assert_eq!(third.prs, vec![3]);
+    // Back: its own last conversation again.
+    step_pr(&ui, cx, "shift-tab", 2).await;
+    assert_eq!(shown_thread(&ui, cx), Some(first.id.clone()));
+    // "new" starts a new conversation.
+    click_element(&ui, cx, "assistant-new");
+    assert_eq!(shown_thread(&ui, cx), None);
+    // Reopened, it shows the last conversation again.
+    ui.keys(cx, "escape");
+    open(&ui, cx).await;
+    assert_eq!(shown_thread(&ui, cx), Some(first.id.clone()));
+    ui.close(cx).await;
+}
+
+// "pop out" moves the assistant into a window of its own that follows the PR in view, keeps it
+// there for `a`, and "dock" puts it back into the sidebar. It closes with the main window.
+#[gpui_kit::test]
+async fn detached_window_follows_the_view_and_docks_back(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    open(&ui, cx).await;
+    let first = ask(&ui, cx, "First question").await;
+    click_element(&ui, cx, "assistant-detach");
+    wait_all(cx, "assistant window", |cx| assistant_window(&ui, cx).is_some() && cx.windows().len() == 2).await;
+    assert!(ui.diff(cx).read_with(cx, |d, _| d.assistant.is_none()));
+    assert!(repo_panel(&ui, cx).read_with(cx, |p, _| p.detached));
+    assert_eq!(f.backend.prefs().get_str("assistant.placement", &["sidebar", "window"], "sidebar"), "window");
+    let window = assistant_window(&ui, cx).unwrap();
+    // Asking in its window goes on with the conversation shown.
+    cx.simulate_input(window, "Asked from the window");
+    cx.simulate_keystrokes(window, "enter");
+    wait_all(cx, "answer in the assistant window", |cx| {
+        shown_thread(&ui, cx) == Some(first.id.clone())
+            && repo_panel(&ui, cx).read(cx).threads.iter().any(|t| t.id == first.id && t.messages.len() == 4)
+    })
+    .await;
+    // It follows the main window's view.
+    step_pr(&ui, cx, "tab", 3).await;
+    assert_eq!(shown_thread(&ui, cx), None);
+    step_pr(&ui, cx, "shift-tab", 2).await;
+    assert_eq!(shown_thread(&ui, cx), Some(first.id.clone()));
+    // `a` shows it in its window, not the sidebar.
+    ui.keys(cx, "a");
+    frame_all(cx);
+    assert!(ui.diff(cx).read_with(cx, |d, _| d.assistant.is_none()));
+    assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+    // Docked again: back in the sidebar, the window gone.
+    click_in(cx, window, "assistant-dock");
+    wait_all(cx, "docked", |cx| cx.windows().len() == 1 && ui.diff(cx).read(cx).assistant.is_some()).await;
+    assert!(assistant_window(&ui, cx).is_none());
+    assert!(!repo_panel(&ui, cx).read_with(cx, |p, _| p.detached));
+    assert_eq!(shown_thread(&ui, cx), Some(first.id.clone()));
+    // Closing the main window closes the assistant's too.
+    click_element(&ui, cx, "assistant-detach");
+    wait_all(cx, "assistant window again", |cx| cx.windows().len() == 2).await;
+    ui.close(cx).await;
+    assert!(cx.update(|cx| cx.windows().is_empty()));
+}
+
+/// Selects two changed rows of the first file with the mouse.
+fn select_lines(ui: &Ui, cx: &mut TestAppContext, first: usize) {
+    let offsets = ui.changed_offsets(cx, 0);
+    ui.reveal_row(cx, 0, offsets[first]);
+    let from = ui.code_position(cx, 0, offsets[first], 0.);
+    let to = ui.code_position(cx, 0, offsets[first + 1], 8.);
+    cx.update_window(ui.window, |_, w, cx| gpui_kit::test::TestWindowExt::drag(w, from, to, cx)).unwrap();
+}
+
+// Selected code is attached to the next question, above its box: `a` keeps the last conversation
+// and adds the lines, they stay when another conversation is shown, and go with a follow-up.
+#[gpui_kit::test]
+async fn selected_lines_attach_to_the_next_question_in_any_conversation(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    open(&ui, cx).await;
+    let first = ask(&ui, cx, "First question").await;
+    select_lines(&ui, cx, 0);
+    open(&ui, cx).await;
+    assert_eq!(shown_thread(&ui, cx), Some(first.id.clone()), "the conversation stays");
+    let attached = panel(&ui, cx).read_with(cx, |p, _| p.attached.clone());
+    assert_eq!(attached.len(), 1);
+    // Other lines are added to them.
+    ui.focus_diff(cx);
+    select_lines(&ui, cx, 1);
+    ui.keys(cx, "a");
+    assert_eq!(panel(&ui, cx).read_with(cx, |p, _| p.attached.len()), 2);
+    // They stay with a new conversation and back in the first; × takes one off.
+    click_element(&ui, cx, "assistant-new");
+    assert_eq!(shown_thread(&ui, cx), None);
+    assert_eq!(panel(&ui, cx).read_with(cx, |p, _| p.attached.len()), 2);
+    let top = ui.diff(cx).read_with(cx, |d, _| d.list.viewport_bounds().top());
+    ui.click(cx, point(px(1110.), top + px(18.)));
+    ui.keys(cx, "down enter");
+    ui.wait(cx, "first conversation picked", |cx| shown_thread(&ui, cx) == Some(first.id.clone())).await;
+    assert_eq!(panel(&ui, cx).read_with(cx, |p, _| p.attached.len()), 2);
+    click_element(&ui, cx, "assistant-unattach-1");
+    assert_eq!(panel(&ui, cx).read_with(cx, |p, _| p.attached.clone()), attached);
+    // A follow-up takes them along.
+    ui.click(cx, point(px(1200.), px(792.)));
+    let followed = ask(&ui, cx, "And these lines?").await;
+    assert_eq!(followed.id, first.id);
+    assert_eq!(followed.messages[2].lines, [attached[0].0.clone()]);
+    let call = latest_call(&f);
+    assert!(args(&call).contains(&"--resume"));
+    let prompt = call["prompt"].as_str().unwrap();
+    assert!(prompt.starts_with("The question is about these lines of src/Module0/Service0.php (in #2"), "{prompt}");
+    assert!(prompt.ends_with("\nQuestion: And these lines?\n"), "{prompt}");
+    assert!(panel(&ui, cx).read_with(cx, |p, _| p.attached.is_empty()));
+    ui.diff(cx).read_with(cx, |d, cx| {
+        let a = &followed.anchors[0];
+        assert_eq!(assistant::marker_at(d, &a.path, a.head_start.unwrap(), cx), Some(first.id.clone()));
+    });
+    ui.close(cx).await;
+}
+
+// The assistant's window opens again where it was when it closed.
+#[gpui_kit::test]
+async fn detached_window_reopens_at_its_last_size(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    open(&ui, cx).await;
+    click_element(&ui, cx, "assistant-detach");
+    wait_all(cx, "assistant window", |cx| cx.windows().len() == 2).await;
+    let window = assistant_window(&ui, cx).unwrap();
+    gpui_kit::VisualTestContext::from_window(window, cx).simulate_resize(gpui_kit::size(px(700.), px(500.)));
+    frame_all(cx);
+    // Closed (here by docking it), then opened again.
+    click_in(cx, window, "assistant-dock");
+    wait_all(cx, "docked", |cx| cx.windows().len() == 1).await;
+    let saved = f.backend.prefs().get::<wispydiff::assistant_window::Placement>("assistant.windowPlacement").expect("placement remembered");
+    assert_eq!((saved.state.as_str(), saved.width, saved.height), ("windowed", 700., 500.));
+    click_element(&ui, cx, "assistant-detach");
+    wait_all(cx, "assistant window again", |cx| cx.windows().len() == 2).await;
+    let reopened = assistant_window(&ui, cx).unwrap();
+    let size = cx.update_window(reopened, |_, w, _| w.window_bounds().get_bounds().size).unwrap();
+    assert_eq!(size, gpui_kit::size(px(700.), px(500.)));
     ui.close(cx).await;
 }

@@ -3,7 +3,8 @@ mod support;
 use std::path::PathBuf;
 
 use support::{pull_request, OriginRepo};
-use wispy_core::assistant::{byline, command, first_prompt, needs_sign_in, parse_line, sign_in, sign_in_command, sign_in_url, Ask, AssistantEvent, Context, Provider, Selection};
+use wispy_core::assistant::{byline, command, first_prompt, needs_sign_in, parse_line, sign_in, sign_in_command, sign_in_url, Ask, AssistantEvent, Context, Provider, Selection, ThreadAnchor};
+use wispy_core::github::Side;
 use wispy_core::cache::Cache;
 use wispy_core::github::GitHubClient;
 use wispy_core::highlight::Highlighter;
@@ -139,9 +140,9 @@ fn asks_in_a_read_only_checkout_of_the_head_and_follows_up_in_the_same_session()
 
     let selection = Selection { path: "src/Order.php".into(), pr_label: "#3".into(), start_line: 2, end_line: 2, text: "+$state = 'picked';".into(), head_start: Some(2), head_end: Some(2) };
     let mut streamed = String::new();
-    let new = NewThread { provider: Provider::Claude, model: Some("opus".into()), effort: Some("high".into()), selection: Some(selection), anchor: None, hidden: vec![] };
+    let new = NewThread { provider: Provider::Claude, model: Some("opus".into()), effort: Some("high".into()), hidden: vec![] };
     let thread = service
-        .ask(&snapshot, (0, 0), None, Some(new), "Is 'picked' a valid state?", |event| {
+        .ask(&snapshot, (0, 0), None, Some(new), &[(selection.clone(), None)], "Is 'picked' a valid state?", |event| {
             if let AssistantEvent::Delta { text } = event {
                 streamed.push_str(text);
             }
@@ -150,6 +151,7 @@ fn asks_in_a_read_only_checkout_of_the_head_and_follows_up_in_the_same_session()
 
     assert_eq!(thread.messages.len(), 2);
     assert_eq!(thread.messages[0].text, "Is 'picked' a valid state?");
+    assert_eq!(thread.messages[0].lines, [selection.clone()], "the question keeps its lines");
     let answer = &thread.messages[1];
     assert!(!answer.error);
     assert!(answer.text.contains("README.md, src"), "ran in a checkout of the head: {}", answer.text);
@@ -174,35 +176,45 @@ fn asks_in_a_read_only_checkout_of_the_head_and_follows_up_in_the_same_session()
     assert_eq!(std::fs::read_to_string(cwd.join("src/Order.php")).unwrap(), "<?php\n$state = 'picked';\n");
 
     // A follow-up resumes the session and sends only the question.
-    let followed = service.ask(&snapshot, (0, 0), Some(&thread.id), None, "And 'shipped'?", |_| {}).unwrap();
+    let followed = service.ask(&snapshot, (0, 0), Some(&thread.id), None, &[], "And 'shipped'?", |_| {}).unwrap();
     assert_eq!(followed.messages.len(), 4);
     assert!(followed.messages[3].text.starts_with("(follow-up)"));
     let calls = asks(log.path());
     assert_eq!(calls[1]["prompt"], "And 'shipped'?");
     assert!(calls[1]["args"].as_array().unwrap().iter().any(|a| a == "--resume"));
 
+    // Lines attached to a follow-up go with it, and are marked in the gutter.
+    let anchor = ThreadAnchor { path: "src/Order.php".into(), pr_index: 0, side: Side::Right, start_line: 2, end_line: 2, head_start: Some(2), head_end: Some(2) };
+    let with_lines = service.ask(&snapshot, (0, 0), Some(&thread.id), None, &[(selection.clone(), Some(anchor.clone()))], "Why here?", |_| {}).unwrap();
+    assert_eq!(with_lines.anchors, [anchor]);
+    assert_eq!(with_lines.messages[4].lines, [selection.clone()]);
+    let calls = asks(log.path());
+    let prompt = calls[2]["prompt"].as_str().unwrap();
+    assert!(prompt.starts_with("The question is about these lines of src/Order.php (in #3, lines 2–2):\n```\n+$state = 'picked';\n```\n"), "{prompt}");
+    assert!(prompt.ends_with("\nQuestion: Why here?\n"), "{prompt}");
+
     // A follow-up can switch model and effort; the thread keeps the choice for later turns.
     service.retune_assistant_thread(&thread.id, Some("sonnet".into()), Some("max".into())).unwrap();
-    let retuned = service.ask(&snapshot, (0, 0), Some(&thread.id), None, "And 'packed'?", |_| {}).unwrap();
+    let retuned = service.ask(&snapshot, (0, 0), Some(&thread.id), None, &[], "And 'packed'?", |_| {}).unwrap();
     assert_eq!((retuned.model.as_deref(), retuned.effort.as_deref()), (Some("sonnet"), Some("max")));
     let calls = asks(log.path());
-    let args: Vec<&str> = calls[2]["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+    let args: Vec<&str> = calls[3]["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
     assert!(args.windows(2).any(|w| w == ["--model", "sonnet"]) && args.windows(2).any(|w| w == ["--effort", "max"]), "{args:?}");
     assert!(args.contains(&"--resume"));
 
     // Failures are kept in the thread; Codex works the same way.
-    let failed = service.ask(&snapshot, (0, 0), Some(&thread.id), None, "fail", |_| {}).unwrap();
+    let failed = service.ask(&snapshot, (0, 0), Some(&thread.id), None, &[], "fail", |_| {}).unwrap();
     assert!(failed.messages.last().unwrap().error);
     assert!(failed.messages.last().unwrap().text.contains("Something went wrong (fake)"));
     assert!(!failed.messages.last().unwrap().sign_in);
-    let expired = service.ask(&snapshot, (0, 0), Some(&thread.id), None, "expired", |_| {}).unwrap();
+    let expired = service.ask(&snapshot, (0, 0), Some(&thread.id), None, &[], "expired", |_| {}).unwrap();
     assert!(expired.messages.last().unwrap().sign_in, "an expired sign-in offers to sign in again");
 
     // A thread whose first turn failed sends the review context again when asked again.
-    let new = NewThread { provider: Provider::Claude, model: None, effort: None, selection: None, anchor: None, hidden: vec![] };
-    let first = service.ask(&snapshot, (0, 0), None, Some(new), "expired", |_| {}).unwrap();
+    let new = NewThread { provider: Provider::Claude, model: None, effort: None, hidden: vec![] };
+    let first = service.ask(&snapshot, (0, 0), None, Some(new), &[], "expired", |_| {}).unwrap();
     assert_eq!(first.session, None);
-    let retried = service.ask(&snapshot, (0, 0), Some(&first.id), None, "What changed?", |_| {}).unwrap();
+    let retried = service.ask(&snapshot, (0, 0), Some(&first.id), None, &[], "What changed?", |_| {}).unwrap();
     assert!(!retried.messages.last().unwrap().error);
     assert_eq!(retried.session.as_deref(), Some("fake-claude-session"));
     assert!(retried.unsent_context.is_none());
@@ -213,8 +225,8 @@ fn asks_in_a_read_only_checkout_of_the_head_and_follows_up_in_the_same_session()
     service.delete_assistant_thread(&first.id).unwrap();
     // Files hidden by the file filter are named apart, not in the list of changed files.
     let hidden = vec!["src/composer.lock".to_string(), "src/New.lock".to_string()];
-    let new = NewThread { provider: Provider::Codex, model: None, effort: None, selection: None, anchor: None, hidden };
-    let codex = service.ask(&snapshot, (0, 0), None, Some(new), "Summarize", |_| {}).unwrap();
+    let new = NewThread { provider: Provider::Codex, model: None, effort: None, hidden };
+    let codex = service.ask(&snapshot, (0, 0), None, Some(new), &[], "Summarize", |_| {}).unwrap();
     assert_eq!(codex.session.as_deref(), Some("fake-codex-thread"));
     assert!(codex.messages[1].text.contains("About “Summarize”"));
     let calls = asks(log.path());
@@ -231,8 +243,8 @@ fn asks_in_a_read_only_checkout_of_the_head_and_follows_up_in_the_same_session()
 #[test]
 fn names_the_checkouts_line_numbers_when_a_higher_pr_moved_the_selection() {
     let selection = Selection { path: "src/Order.php".into(), pr_label: "#2".into(), start_line: 10, end_line: 12, text: "x".into(), head_start: Some(14), head_end: Some(16) };
-    let context = Context { range_label: "acme/shop #2–#3".into(), titles: vec![], reviewer: None, authors: vec![], others: vec![], files: vec![], selection: Some(selection), hidden: vec![] };
-    assert!(first_prompt(&context, "Why?").contains("lines of src/Order.php (in #2, lines 10–12; lines 14–16 in the checkout)"));
+    let context = Context { range_label: "acme/shop #2–#3".into(), titles: vec![], reviewer: None, authors: vec![], others: vec![], files: vec![], hidden: vec![] };
+    assert!(first_prompt(&context, &[selection], "Why?").contains("lines of src/Order.php (in #2, lines 10–12; lines 14–16 in the checkout)"));
 }
 
 #[test]
@@ -244,17 +256,16 @@ fn tells_the_assistant_whether_the_reviewer_wrote_the_prs() {
         authors: authors.iter().map(|a| a.to_string()).collect(),
         others: vec![],
         files: vec![],
-        selection: None,
         hidden: vec![],
     };
-    let own = first_prompt(&context(Some("jan"), &["Jan"]), "Why?");
+    let own = first_prompt(&context(Some("jan"), &["Jan"]), &[], "Why?");
     assert!(own.contains("The reviewer is @jan, and every PR of the stack is theirs"), "{own}");
     assert!(own.contains("don't suggest asking the author"), "{own}");
-    let mixed = first_prompt(&context(Some("jan"), &["jan", "alice"]), "Why?");
+    let mixed = first_prompt(&context(Some("jan"), &["jan", "alice"]), &[], "Why?");
     assert!(mixed.contains("The ones \"by the reviewer\" are their own") && mixed.contains("don't suggest asking the author"), "{mixed}");
-    let theirs = first_prompt(&context(Some("jan"), &["alice"]), "Why?");
+    let theirs = first_prompt(&context(Some("jan"), &["alice"]), &[], "Why?");
     assert!(theirs.contains("the PRs are someone else's") && !theirs.contains("don't suggest asking"), "{theirs}");
-    assert!(!first_prompt(&context(None, &["alice"]), "Why?").contains("The reviewer is @"), "unknown reviewer");
+    assert!(!first_prompt(&context(None, &["alice"]), &[], "Why?").contains("The reviewer is @"), "unknown reviewer");
 
     assert_eq!(byline("Jan", Some("jan")), "by the reviewer");
     assert_eq!(byline("alice", Some("jan")), "by @alice");

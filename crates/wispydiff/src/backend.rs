@@ -1221,6 +1221,8 @@ impl Backend {
         new_thread: Option<wispy_core::service::NewThread>,
         // A follow-up's model and effort (the conversation keeps them from then on).
         retune: Option<(Option<String>, Option<String>)>,
+        // The lines attached to the question.
+        lines: Vec<wispy_core::assistant::AskedLines>,
         question: String,
         mut on_event: impl FnMut(AssistantEvent) + Send + 'static,
     ) -> impl Future<Output = Result<Thread, String>> + Send + 'static {
@@ -1241,6 +1243,7 @@ impl Backend {
                         (lo, hi),
                         thread_id.as_deref(),
                         new_thread,
+                        &lines,
                         &question,
                         |event| {
                             on_event(event.clone());

@@ -19,6 +19,11 @@ pub fn init(backend: Arc<Backend>, cx: &mut App) {
     cx.set_global(Settings(backend));
 }
 
+/// The preferences are there (not after a test tore the app down).
+pub fn available(cx: &App) -> bool {
+    cx.has_global::<Settings>()
+}
+
 fn prefs(cx: &App) -> &Prefs {
     cx.global::<Settings>().0.prefs()
 }

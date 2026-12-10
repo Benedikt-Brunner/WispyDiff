@@ -617,9 +617,6 @@ impl DiffViewer {
                 let (view_id, stack_id, hi) = (self.view_id.clone(), self.stack_id.clone(), self.hi);
                 panel.update(cx, |p, cx| p.set_view(view_id, stack_id, hi, window, cx));
             }
-            if let Some(assistant) = &self.assistant {
-                let _ = assistant;
-            }
             cx.notify();
             return;
         }
@@ -2204,10 +2201,10 @@ impl DiffViewer {
 
     pub fn open_assistant(&mut self, thread: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.panel = None;
-        let context = if thread.is_some() { assistant::AskContext::none(self.range_label()) } else { self.selection_context(cx) };
+        let lines = if thread.is_some() { None } else { self.selection_context(cx) };
         let Some(panel) = self.assistant_panel.clone() else { return };
-        assistant::open(self, &panel, context, thread, window, cx);
-        self.assistant = Some(panel);
+        // Detached, it shows in its own window instead.
+        self.assistant = assistant::open(self, &panel, lines, thread, window, cx).then_some(panel);
         cx.notify();
     }
 
@@ -2232,9 +2229,9 @@ impl DiffViewer {
 
     // ---------- the selected code (assistant context, copy) ----------
 
-    /// The selected rows (text selection, else the gutter selection) as assistant context.
-    pub fn selection_context(&mut self, cx: &mut Context<Self>) -> assistant::AskContext {
-        let none = assistant::AskContext::none(self.range_label());
+    /// The selected rows (text selection, else the gutter selection), to attach to a question.
+    pub fn selection_context(&mut self, cx: &mut Context<Self>) -> Option<wispy_core::assistant::AskedLines> {
+        let none = None;
         let Some(range) = self.text_selection.as_ref().map(|s| s.rows()).or(self.selection) else { return none };
         let (file, mode, from, to) = (range.file, range.mode, range.from, range.to);
         let first = self.target_at(file, mode, from, true, cx).or_else(|| self.target_at(file, mode, from, false, cx));
@@ -2279,9 +2276,8 @@ impl DiffViewer {
             (last.anchor.line, last.anchor.line)
         };
         let (head_start, head_end) = (heads.iter().min().copied(), heads.iter().max().copied());
-        assistant::AskContext {
-            range_label: self.range_label(),
-            selection: Some(wispy_core::assistant::Selection {
+        Some((
+            wispy_core::assistant::Selection {
                 path: self.view.summary.files[file].path.clone(),
                 pr_label: format!("#{}", self.prs[last.anchor.pr as usize].number),
                 start_line: start,
@@ -2289,8 +2285,8 @@ impl DiffViewer {
                 text: lines.join("\n"),
                 head_start,
                 head_end,
-            }),
-            anchor: Some(wispy_core::assistant::ThreadAnchor {
+            },
+            Some(wispy_core::assistant::ThreadAnchor {
                 path: last.anchor.path.clone(),
                 pr_index: last.anchor.pr as usize,
                 side: last.anchor.side,
@@ -2299,7 +2295,7 @@ impl DiffViewer {
                 head_start,
                 head_end,
             }),
-        }
+        ))
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {

@@ -355,8 +355,6 @@ pub struct Context {
     /// The range's changed files, without their diffs (the CLI asks for those with `file_diff`).
     #[serde(default)]
     pub files: Vec<ChangedFile>,
-    /// Set when asking about selected lines.
-    pub selection: Option<Selection>,
     /// Paths hidden by the reviewer's file filter (left out of `files`).
     #[serde(default)]
     pub hidden: Vec<String>,
@@ -376,6 +374,13 @@ pub struct ChangedFile {
     pub noise: Option<String>,
     /// The PRs of the range that changed it ("#12"), when the range has several.
     pub prs: Vec<String>,
+}
+
+impl Thread {
+    /// The lines asked about in it (gutter markers).
+    pub fn asked_lines(&self) -> impl Iterator<Item = &ThreadAnchor> {
+        self.selection.iter().chain(self.anchors.iter())
+    }
 }
 
 impl ChangedFile {
@@ -429,9 +434,41 @@ pub struct Selection {
     pub head_end: Option<u32>,
 }
 
-/// The first prompt of a thread: the review context, then the question. Follow-ups resume the
-/// CLI session and send just the question.
-pub fn first_prompt(context: &Context, question: &str) -> String {
+/// Lines the reviewer attached to a question: what they selected, and where it is in its PR's diff
+/// (for the gutter markers).
+pub type AskedLines = (Selection, Option<ThreadAnchor>);
+
+/// A question with the lines attached to it (just the question when none are).
+pub fn question_prompt(lines: &[Selection], question: &str) -> String {
+    if lines.is_empty() {
+        return question.to_string();
+    }
+    let mut prompt = String::new();
+    for (i, selection) in lines.iter().enumerate() {
+        // In a range, a higher PR may have moved the lines; the checkout's numbers are what to cite.
+        let head = match (selection.head_start, selection.head_end) {
+            (Some(start), Some(end)) if (start, end) != (selection.start_line, selection.end_line) => {
+                format!("; lines {start}–{end} in the checkout")
+            }
+            _ => String::new(),
+        };
+        prompt.push_str(&format!(
+            "{} these lines of {} (in {}, lines {}–{}{head}):\n```\n{}\n```\n",
+            if i == 0 { "The question is about" } else { "And" },
+            selection.path,
+            selection.pr_label,
+            selection.start_line,
+            selection.end_line,
+            selection.text
+        ));
+    }
+    prompt.push_str(&format!("\nQuestion: {question}\n"));
+    prompt
+}
+
+/// The first prompt of a thread: the review context, then the question (with the lines attached
+/// to it). Follow-ups resume the CLI session and send just the question, with its lines.
+pub fn first_prompt(context: &Context, lines: &[Selection], question: &str) -> String {
     let mut prompt = String::from(
         "You are helping review a GitHub pull request stack. The reviewer is looking at some of its PRs, but the \
          whole stack is yours to explore: they're reviewed together. The current directory is a read-only \
@@ -467,19 +504,6 @@ pub fn first_prompt(context: &Context, question: &str) -> String {
             prompt.push_str(&format!("- {other}\n"));
         }
     }
-    if let Some(selection) = &context.selection {
-        // In a range, a higher PR may have moved the lines; the checkout's numbers are what to cite.
-        let head = match (selection.head_start, selection.head_end) {
-            (Some(start), Some(end)) if (start, end) != (selection.start_line, selection.end_line) => {
-                format!("; lines {start}–{end} in the checkout")
-            }
-            _ => String::new(),
-        };
-        prompt.push_str(&format!(
-            "\nThe question is about these lines of {} (in {}, lines {}–{}{head}):\n```\n{}\n```\n",
-            selection.path, selection.pr_label, selection.start_line, selection.end_line, selection.text
-        ));
-    }
     if !context.hidden.is_empty() {
         prompt.push_str(
             "\nThe reviewer hid these changed files from their view; look at them only if the question needs them:\n",
@@ -500,7 +524,11 @@ pub fn first_prompt(context: &Context, question: &str) -> String {
         prompt.push_str(&file.line());
     }
     prompt.push('\n');
-    prompt.push_str(&format!("Question: {question}\n"));
+    if lines.is_empty() {
+        prompt.push_str(&format!("Question: {question}\n"));
+    } else {
+        prompt.push_str(&question_prompt(lines, question));
+    }
     prompt
 }
 
@@ -667,6 +695,9 @@ pub struct Message {
     /// What the assistant did to the review's drafts during the turn, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub comments: Vec<CommentOutcome>,
+    /// The lines the reviewer attached to a question.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<Selection>,
 }
 
 /// A conversation, stored locally per repo.
@@ -681,8 +712,12 @@ pub struct Thread {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub session: Option<String>,
-    /// Set for threads about selected lines (for gutter markers and "turn into comment").
+    /// The lines of its first question, in conversations from before lines were attached to any
+    /// question (see `anchors`).
     pub selection: Option<ThreadAnchor>,
+    /// The lines attached to its questions, for the gutter markers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchors: Vec<ThreadAnchor>,
     pub messages: Vec<Message>,
     pub created_at: i64,
     /// The review context while no turn has succeeded yet, so asking again still sends it.

@@ -176,7 +176,16 @@ impl Session {
         session.load_inbox(cx);
         backend.start_prefetch();
         // The window is gone (the app quits): its background work stops too.
-        cx.on_release(|session, _| session.backend.shut_down()).detach();
+        cx.on_release(|session, cx| {
+            session.backend.shut_down();
+            // The assistant's own window goes with the main window.
+            if let Some(handle) = session.assistant.window.take() {
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                });
+            }
+        })
+        .detach();
         session
     }
 

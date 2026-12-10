@@ -4,6 +4,7 @@
 //! performance scenarios against it and prints JSON (see `perf.rs`).
 
 pub mod app;
+pub mod assistant_window;
 pub mod backend;
 pub mod description;
 pub mod diff;

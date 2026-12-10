@@ -65,8 +65,8 @@ fn lists_the_changed_files_in_the_prompt_and_shows_their_diffs_on_request() {
         ["file_diff", { "path": "src/Order.php", "pr": 7 }],
         ["file_diff", { "path": "README.md" }],
     ]);
-    let new = NewThread { provider: Provider::Claude, model: None, effort: None, selection: None, anchor: None, hidden: vec!["docs/notes.md".into()] };
-    let thread = service.ask(&snapshot, (0, 1), None, Some(new), &format!("tools:{steps}"), |_| {}).unwrap();
+    let new = NewThread { provider: Provider::Claude, model: None, effort: None, hidden: vec!["docs/notes.md".into()] };
+    let thread = service.ask(&snapshot, (0, 1), None, Some(new), &[], &format!("tools:{steps}"), |_| {}).unwrap();
 
     // The prompt names the changed files without their changes; hidden ones apart.
     let prompt = last_prompt(log.path());
@@ -98,8 +98,8 @@ fn lists_the_changed_files_in_the_prompt_and_shows_their_diffs_on_request() {
         ["file_diff", { "path": "README.md", "pr": 3 }],
         ["pr_files", { "pr": 9 }],
     ]);
-    let new = NewThread { provider: Provider::Claude, model: None, effort: None, selection: None, anchor: None, hidden: vec![] };
-    let thread = service.ask(&snapshot, (1, 1), None, Some(new), &format!("tools:{steps}"), |_| {}).unwrap();
+    let new = NewThread { provider: Provider::Claude, model: None, effort: None, hidden: vec![] };
+    let thread = service.ask(&snapshot, (1, 1), None, Some(new), &[], &format!("tools:{steps}"), |_| {}).unwrap();
     let prompt = last_prompt(log.path());
     assert!(prompt.contains("\n- #1 PR 1 — by @octocat (below; its changes are in the checkout)\n- #3 PR 3 — by @octocat (above; not in the checkout)\n"), "{prompt}");
     assert!(!prompt.contains("- src/Later.php"), "other PRs' files aren't listed up front: {prompt}");
@@ -126,8 +126,8 @@ fn lists_the_changed_files_in_the_prompt_and_shows_their_diffs_on_request() {
         ["list_drafts", {}],
         ["edit_draft", { "ref": "d1", "body": "on #3, edited" }],
     ]);
-    let new = NewThread { provider: Provider::Claude, model: None, effort: None, selection: None, anchor: None, hidden: vec![] };
-    let thread = service.ask(&snapshot, (1, 1), None, Some(new), &format!("tools:{steps}"), |_| {}).unwrap();
+    let new = NewThread { provider: Provider::Claude, model: None, effort: None, hidden: vec![] };
+    let thread = service.ask(&snapshot, (1, 1), None, Some(new), &[], &format!("tools:{steps}"), |_| {}).unwrap();
     let answer = &thread.messages.last().unwrap().text;
     let lines: Vec<&str> = answer.lines().collect();
     assert_eq!(
