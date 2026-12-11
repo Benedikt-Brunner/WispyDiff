@@ -359,6 +359,7 @@ impl AssetSource for Assets {
             "wispy/list.svg" => Some(Cow::Borrowed(include_bytes!("../../../assets/ui/list.svg"))),
             "wispy/tree.svg" => Some(Cow::Borrowed(include_bytes!("../../../assets/ui/tree.svg"))),
             "wispy/filter.svg" => Some(Cow::Borrowed(include_bytes!("../../../assets/ui/filter.svg"))),
+            "wispy/reload.svg" => Some(Cow::Borrowed(include_bytes!("../../../assets/ui/reload.svg"))),
             _ => return gpui_kit::assets::Assets.load(path),
         })
     }

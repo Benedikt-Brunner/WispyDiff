@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use gpui_kit::prelude::*;
+use gpui_kit::TestSupportExt;
 use gpui_kit::{
     anchored, canvas, deferred, div, px, App, Context, DispatchPhase, Entity, FocusHandle, Focusable, FontWeight,
     KeyBinding, Render, ScrollDelta, ScrollWheelEvent, SharedString, Subscription, Task, Window,
@@ -697,7 +698,7 @@ impl WispyApp {
         }
         let s = self.session.read(cx);
         let drafts = s.drafts.len();
-        let newer = s.newer.is_some();
+        let update = s.stack_update();
         header
             .when(showing, |d| {
                 let label = if drafts > 0 { format!("Submit review · {drafts}") } else { "Submit review".into() };
@@ -709,11 +710,15 @@ impl WispyApp {
                         .on_click(cx.listener(|this, _, window, cx| this.open_submit(window, cx))),
                 )
             })
-            .when(newer, |d| {
+            .when_some(update, |d, update| {
+                let tip = update.tooltip();
                 d.child(
                     div()
                         .id("update-banner")
+                        .flex()
                         .flex_none()
+                        .items_center()
+                        .gap(u(5.))
                         .px(u(10.))
                         .py(u(3.))
                         .rounded(u(6.))
@@ -722,8 +727,11 @@ impl WispyApp {
                         .text_size(u(12.))
                         .font_weight(FontWeight::MEDIUM)
                         .cursor_pointer()
-                        .child("New commits pushed · load latest")
-                        .on_click(cx.listener(|this, _, _, cx| this.session.update(cx, |s, cx| s.load_newer(cx)))),
+                        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                        .child(crate::ui::icon("reload", 12., p.pr(1)))
+                        .child(update.label())
+                        .on_click(cx.listener(|this, _, _, cx| this.session.update(cx, |s, cx| s.load_newer(cx))))
+                        .test_support(),
                 )
             })
     }
@@ -888,11 +896,13 @@ impl WispyApp {
         }
         let (lo, hi) = (shown.range.lo, shown.range.hi);
         let mono = crate::ui::mono_family(cx);
+        let update = s.stack_update();
         let chips = stack.prs.iter().enumerate().map(|(i, pr)| {
             let selected = i >= lo && i <= hi;
             let color = p.pr(i as u8);
             let warn = stack.needs_rebase.get(i).copied().unwrap_or(false);
             let ready = s.ready(i, i);
+            let updated = update.as_ref().is_some_and(|u| u.touches(pr.number));
             let tip = format!(
                 "{}\n{} ← {}{}{}\nShift-click to select a range · double-click for the description",
                 pr.title,
@@ -945,6 +955,24 @@ impl WispyApp {
                 .child(div().min_w(px(0.)).whitespace_nowrap().text_ellipsis().overflow_hidden().child(pr.title.clone()))
                 .when(pr.auto_merge, |d| d.child(div().flex_none().text_size(u(10.)).text_color(p.add_fg).child("auto")))
                 .when(warn, |d| d.child(div().flex_none().text_color(p.pr(1)).child("⚠")))
+                .when(updated, |d| {
+                    let tip = update.as_ref().map(|u| u.chip_tooltip(pr.number)).unwrap_or_default();
+                    d.child(
+                        div()
+                            .id(("stack-chip-update", i))
+                            .flex_none()
+                            .p(u(2.))
+                            .rounded(u(4.))
+                            .hover(|d| d.bg(p.pr(1).opacity(0.2)))
+                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.session.update(cx, |s, cx| s.load_newer(cx));
+                            }))
+                            .child(crate::ui::icon("reload", 12., p.pr(1)))
+                            .test_support(),
+                    )
+                })
                 .when(!ready, |d| d.child(div().size(u(5.)).flex_none().rounded_full().bg(p.fg_muted.opacity(0.5))))
         });
         // Where several PRs build on one, a switch between those branches follows its chip.

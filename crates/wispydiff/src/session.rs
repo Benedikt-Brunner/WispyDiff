@@ -350,6 +350,15 @@ impl Session {
         }
     }
 
+    /// What the newer version waiting for "load latest" changes, PR by PR.
+    pub fn stack_update(&self) -> Option<crate::logic::stack_updates::StackUpdate> {
+        fn heads(s: &OpenedStack) -> impl Iterator<Item = (u64, &str)> {
+            s.snapshot.stack.prs.iter().map(|pr| pr.number).zip(s.snapshot.heads.iter().map(String::as_str))
+        }
+        let (newer, stack) = (self.newer.as_ref()?, self.stack.as_ref()?);
+        Some(crate::logic::stack_updates::StackUpdate::between(heads(stack), heads(newer)))
+    }
+
     fn load_repo_state(&mut self, cx: &mut Context<Self>) {
         let Some(repo) = self.repo() else { return };
         self.viewed.clear();
