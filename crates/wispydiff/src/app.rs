@@ -602,6 +602,10 @@ impl WispyApp {
             list.push(Command::new("whitespace", label, with(|s, cx| s.toggle_whitespace(cx))));
             let label = if s.hide_mechanical { "Show mechanical changes (renames, reformatting)" } else { "Fold mechanical changes (renames, reformatting)" };
             list.push(Command::new("mechanical", label, |_, window, cx| window.dispatch_action(Box::new(crate::diff::ToggleMechanical), cx)));
+            if let Some(diff) = &self.diff {
+                let label = if diff.read(cx).blame_on { "Hide blame" } else { "Blame: show who last changed each line" };
+                list.push(Command::new("blame", label, |_, window, cx| window.dispatch_action(Box::new(crate::diff::ToggleBlame), cx)));
+            }
         }
         list.push(Command::new("inbox", "Go to inbox", with(|s, cx| s.go_home(cx))));
         list.push(Command::new("theme", "Change theme…", |_, window, cx| window.dispatch_action(Box::new(OpenThemes), cx)));

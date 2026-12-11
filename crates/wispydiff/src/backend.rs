@@ -714,6 +714,58 @@ impl Backend {
         async move { task.await.map_err(|e| e.to_string())? }
     }
 
+    /// Which commit last changed each line of file `file`: its head version (`new_side`) or its
+    /// base version.
+    pub fn blame(
+        self: &Arc<Self>,
+        view_id: String,
+        file: usize,
+        new_side: bool,
+    ) -> impl Future<Output = Result<Arc<wispy_core::blame::Blame>, String>> + Send + 'static {
+        let backend = self.clone();
+        let task = self.runtime().spawn(async move {
+            let (view, snapshot) = backend
+                .view_with_stack(&view_id)
+                .ok_or_else(|| format!("diff {view_id} is no longer open"))?;
+            let summary = view.summary.files.get(file).ok_or("no such file")?;
+            let (commit, path) = match new_side {
+                true => (view.summary.head_sha.clone(), summary.path.clone()),
+                false => (view.summary.base_sha.clone(), summary.old_path.clone().unwrap_or_else(|| summary.path.clone())),
+            };
+            let service = backend.service()?;
+            backend
+                .blocking(move || service.blame(&snapshot, &commit, &path))
+                .await
+                .map(Arc::new)
+        });
+        async move { task.await.map_err(|e| e.to_string())? }
+    }
+
+    /// Opens blamed commit `sha` in the browser: the PR it was merged through, else the commit.
+    /// Returns the URL opened.
+    pub fn open_commit(
+        self: &Arc<Self>,
+        view_id: String,
+        sha: String,
+    ) -> impl Future<Output = Result<String, String>> + Send + 'static {
+        let backend = self.clone();
+        let task = self.runtime().spawn(async move {
+            let (_, snapshot) = backend
+                .view_with_stack(&view_id)
+                .ok_or_else(|| format!("diff {view_id} is no longer open"))?;
+            let url = backend.service()?.commit_link(&snapshot, &sha).await;
+            let opened = url.clone();
+            backend
+                .blocking(move || {
+                    open_in_browser(&opened);
+                    Ok(())
+                })
+                .await?;
+            Ok(url)
+        });
+        async move { task.await.map_err(|e| e.to_string())? }
+    }
+
     /// Highlighted head lines `start..=end` (1-based) of file `file`, for expanding a gap of
     /// unchanged lines in the unified diff.
     pub fn head_lines(

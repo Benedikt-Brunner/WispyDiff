@@ -386,7 +386,7 @@ impl DiffViewer {
     pub fn render_insert(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx).clone();
         let Some(item) = self.items_by_key.get(key).cloned() else { return div().into_any_element() };
-        let indent = super::rows::gutter_width(self, cx) * 2. + super::u_px(16. + 8., cx);
+        let indent = self.blame_width(cx) + super::rows::gutter_width(self, cx) * 2. + super::u_px(16. + 8., cx);
         let content = match item.kind {
             CommentKind::Composer => match &self.composer {
                 Some((_, composer)) => composer.clone().into_any_element(),

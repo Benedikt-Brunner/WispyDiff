@@ -163,8 +163,22 @@ impl RepoStore {
     /// Returns how many were fetched.
     pub fn hydrate(&self, git: &Git, commit: &str) -> Result<usize> {
         let missing = self.missing_blobs(git, commit)?;
+        self.fetch_blobs(git, &missing)?;
+        Ok(missing.len())
+    }
+
+    /// Downloads, in one batch, the blobs of every version of `path` in `commit`'s history that
+    /// the partial clone doesn't have yet (`git blame` reads them all). Returns how many.
+    pub fn hydrate_history(&self, git: &Git, commit: &str, path: &str) -> Result<usize> {
+        let listing = git.run_string(&["rev-list", "--objects", "--missing=print", commit, "--", path])?;
+        let missing: Vec<String> = listing.lines().filter_map(|l| l.strip_prefix('?')).map(str::to_string).collect();
+        self.fetch_blobs(git, &missing)?;
+        Ok(missing.len())
+    }
+
+    fn fetch_blobs(&self, git: &Git, missing: &[String]) -> Result<()> {
         if missing.is_empty() {
-            return Ok(0);
+            return Ok(());
         }
         let mut input = missing.join("\n");
         input.push('\n');
@@ -185,7 +199,7 @@ impl RepoStore {
             ],
             input.as_bytes(),
         )?;
-        Ok(missing.len())
+        Ok(())
     }
 
     /// The paths of `commit`'s files whose blobs are downloaded, and how many aren't.

@@ -47,6 +47,7 @@ pub struct Fixture {
     pub origin: PathBuf,
     pub backend: Arc<Backend>,
     server: Option<Child>,
+    port: u16,
     _serial: MutexGuard<'static, ()>,
 }
 impl Fixture {
@@ -127,8 +128,19 @@ impl Fixture {
             origin,
             backend,
             server: Some(server),
+            port,
             _serial: serial,
         }
+    }
+    /// A GET to the fake GitHub server (its `/__…` switches).
+    pub fn get(&self, path: &str) {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{path}: {response}");
     }
     pub fn git(&self, args: &[&str]) -> String {
         Git::new(self.origin.join(".git"), None)

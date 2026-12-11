@@ -2,6 +2,15 @@
 use super::*;
 
 impl DiffViewer {
+    /// The commit blamed for line `line` of file `file`'s head (`new_side`) or base version, once
+    /// its blame has loaded.
+    pub fn blamed_commit(&self, file: usize, new_side: bool, line: u32) -> Option<String> {
+        match self.blames.get(&(file, new_side))? {
+            blame::BlameState::Ready(blame) => blame.at(line).map(|(_, c)| c.sha.clone()),
+            _ => None,
+        }
+    }
+
     /// The real insert padding before a thread/draft/composer card.
     pub fn comment_card_indent(&self, cx: &App) -> Pixels {
         let digits = self
