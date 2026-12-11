@@ -1,5 +1,6 @@
 //! Minimal, stateful fake of the GitHub endpoints WispyDiff calls: PRs, stack lookups, review
-//! threads (GraphQL), posting reviews, file comments, replies and resolves, and merging.
+//! threads (GraphQL), posting reviews, file comments, replies and resolves, merging and marking
+//! drafts ready for review.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -29,6 +30,10 @@ struct State {
     branch: bool,
     /// PRs someone enabled auto-merge on outside the app (`GET /__auto-merge/N`).
     auto_merge: Vec<u64>,
+    /// Draft PRs (`GET /__draft/N`); marking one ready for review takes it out.
+    drafts: Vec<u64>,
+    /// PRs the app marked ready for review, in order (`GET /__ready`).
+    ready: Vec<u64>,
     /// Commit → the PR it closed when merged (`GET /__merged/<sha>/N`): a squash commit.
     merged: HashMap<String, u64>,
 }
@@ -37,6 +42,10 @@ impl State {
     /// Whether auto-merge is enabled on PR `number` (by the app or, as seeded, elsewhere).
     fn auto_merge(&self, number: u64) -> bool {
         self.auto_merge.contains(&number) || self.merges.iter().any(|m| m["number"] == json!(number) && m["auto"] == json!(true))
+    }
+
+    fn draft(&self, number: u64) -> bool {
+        self.drafts.contains(&number)
     }
 
     fn id(&mut self) -> u64 {
@@ -136,8 +145,8 @@ fn handle(mut stream: TcpStream, fixture: &Fixture, state: &Mutex<State>) {
     let (method, target) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
     {
         let mut state = state.lock().unwrap();
-        if target == "/__merges" {
-            let response = Value::Array(state.merges.clone()).to_string();
+        if target == "/__merges" || target == "/__ready" {
+            let response = if target == "/__ready" { json!(state.ready).to_string() } else { Value::Array(state.merges.clone()).to_string() };
             let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len());
             return;
         }
@@ -159,6 +168,11 @@ fn handle(mut stream: TcpStream, fixture: &Fixture, state: &Mutex<State>) {
                     let number: u64 = number.parse().unwrap_or(0);
                     let oid = if oid == "head" { run_git(&fixture.origin, &["rev-parse", &format!("refs/pull/{number}/head")]) } else { oid.to_string() };
                     state.latest_review.insert(number, json!({ "state": "APPROVED", "submittedAt": "2026-09-29T10:00:00Z", "commit": { "oid": oid } }));
+                }
+            }
+            _ if target.starts_with("/__draft/") => {
+                if let Ok(number) = target["/__draft/".len()..].parse() {
+                    state.drafts.push(number);
                 }
             }
             _ if target.starts_with("/__auto-merge/") => {
@@ -301,7 +315,7 @@ fn search_nodes(fixture: &Fixture, state: &State, numbers: &[u64]) -> Vec<Value>
         .filter(|(_, pr)| numbers.contains(&pr.number))
         .map(|(i, pr)| {
             json!({
-                "number": pr.number, "title": pr.title, "isDraft": false,
+                "number": pr.number, "title": pr.title, "isDraft": state.draft(pr.number),
                 "url": format!("https://github.com/{}/{}/pull/{}", fixture.owner, fixture.repo, pr.number),
                 "updatedAt": format!("2026-09-{:02}T10:00:00Z", 10 + i),
                 "headRefName": pr.head_ref, "baseRefName": pr.base_ref,
@@ -344,14 +358,20 @@ fn graphql(body: &Value, fixture: &Fixture, state: &mut State) -> (&'static str,
                 "squashMergeAllowed": true, "mergeCommitAllowed": true, "rebaseMergeAllowed": false, "autoMergeAllowed": true, "viewerDefaultMergeMethod": "SQUASH",
                 "defaultBranchRef": { "name": "main" },
                 "pullRequest": {
-                    "id": format!("PR_{number}"), "number": number, "title": pr.title, "state": "OPEN", "isDraft": false,
+                    "id": format!("PR_{number}"), "number": number, "title": pr.title, "state": "OPEN", "isDraft": state.draft(number),
                     "body": description(number),
-                    "baseRefName": pr.base_ref, "mergeStateStatus": if green { "CLEAN" } else { "BLOCKED" },
+                    "baseRefName": pr.base_ref, "mergeStateStatus": if state.draft(number) { "DRAFT" } else if green { "CLEAN" } else { "BLOCKED" },
                     "autoMergeRequest": if auto { json!({ "enabledAt": "2026-09-30T10:00:00Z" }) } else { Value::Null },
                     "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": if green { "SUCCESS" } else { "PENDING" } } } }] }
                 }
             } } }),
         );
+    }
+    if query.contains("markPullRequestReadyForReview(") {
+        let number = variables["id"].as_str().and_then(|id| id.strip_prefix("PR_")).and_then(|n| n.parse::<u64>().ok()).unwrap_or_default();
+        state.drafts.retain(|n| *n != number);
+        state.ready.push(number);
+        return ("200 OK", json!({ "data": { "markPullRequestReadyForReview": { "pullRequest": { "isDraft": false } } } }));
     }
     for (mutation, auto) in [("mergePullRequest(", false), ("enablePullRequestAutoMerge(", true)] {
         if query.contains(mutation) {
@@ -417,7 +437,7 @@ fn pull_json(pr: &FixturePr, fixture: &Fixture, state: &State) -> Value {
         "number": pr.number,
         "title": pr.title,
         "state": "open",
-        "draft": false,
+        "draft": state.draft(pr.number),
         "merged_at": null,
         "html_url": format!("https://github.com/{}/{}/pull/{}", fixture.owner, fixture.repo, pr.number),
         // As in the inbox search: #1 is yours.

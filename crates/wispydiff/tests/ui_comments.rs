@@ -1285,6 +1285,90 @@ async fn secondary_enter_from_merge_body_submits(cx: &mut TestAppContext) {
     ui.close(cx).await;
 }
 
+fn sheet_wants_ready(ui: &Ui, cx: &mut TestAppContext, number: u64) -> bool {
+    ui.app.read_with(cx, |a, cx| a.sheet.as_ref().unwrap().read(cx).wants_ready(number))
+}
+
+fn stack_drafts(ui: &Ui, cx: &mut TestAppContext) -> Vec<u64> {
+    ui.session.read_with(cx, |s, _| s.stack.as_ref().unwrap().prs.iter().filter(|p| p.draft).map(|p| p.number).collect())
+}
+
+#[gpui_kit::test]
+async fn marks_a_draft_ready_for_review_from_the_sheet(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    fixture.get("/__draft/2");
+    let backend = Backend::with_github(
+        fixture.data.path().into(),
+        fixture.api(),
+        "fixture-token".into(),
+    );
+    let ui = Ui::new(backend.clone(), cx);
+    let diff = ui.open(cx, 2).await;
+    assert_eq!(stack_drafts(&ui, cx), [2]);
+    ui.sheet(cx).await;
+    let drafts: Vec<bool> = ui.app.read_with(cx, |a, cx| {
+        let sheet = a.sheet.as_ref().unwrap().read(cx);
+        [1, 2].map(|n| sheet.is_draft(n)).to_vec()
+    });
+    assert_eq!(drafts, [false, true]);
+    // The sheet opens in #2's summary: the key acts on it, and again turns it off.
+    assert_eq!(ui.app.read_with(cx, |a, cx| a.sheet.as_ref().unwrap().read(cx).focused()), Some(2));
+    ui.press(cx, secondary("shift-r"));
+    assert!(sheet_wants_ready(&ui, cx, 2));
+    ui.press(cx, secondary("shift-r"));
+    assert!(!sheet_wants_ready(&ui, cx, 2));
+    ui.press(cx, secondary("shift-r"));
+    // Marking it ready alone is something to submit.
+    ui.submitted(cx).await;
+    assert_eq!(
+        ui.app.read_with(cx, |a, _| a.toast_text()).as_deref(),
+        Some("#2 ready for review")
+    );
+    assert_eq!(fixture.get("/__ready"), serde_json::json!([2]));
+    assert!(stack_drafts(&ui, cx).is_empty());
+    assert!(fixture.get("/__merges").as_array().unwrap().is_empty());
+    assert!(fixture
+        .get("/repos/wispy/fixture/pulls/2/reviews")
+        .as_array()
+        .unwrap()
+        .is_empty());
+    drop(diff);
+    drop(backend);
+    ui.close(cx).await;
+}
+
+#[gpui_kit::test]
+async fn merging_a_draft_marks_it_ready_first(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    fixture.get("/__draft/2");
+    let backend = Backend::with_github(
+        fixture.data.path().into(),
+        fixture.api(),
+        "fixture-token".into(),
+    );
+    let ui = Ui::new(backend.clone(), cx);
+    let diff = ui.open(cx, 2).await;
+    ui.sheet(cx).await;
+    ui.press(cx, secondary("shift-m"));
+    assert!(sheet_wants_ready(&ui, cx, 2));
+    // Not blocked as a draft: the commit title and message are there to edit.
+    wait_fields(&ui, cx, 2).await;
+    ui.submitted(cx).await;
+    assert_eq!(
+        ui.app.read_with(cx, |a, _| a.toast_text()).as_deref(),
+        Some("#2 ready for review · Auto-merge enabled for #2")
+    );
+    assert_eq!(fixture.get("/__ready"), serde_json::json!([2]));
+    let merges = fixture.get("/__merges");
+    assert_eq!(merges.as_array().unwrap().len(), 1);
+    assert_eq!(merges[0]["number"], 2);
+    assert_eq!(merges[0]["auto"], true);
+    assert!(stack_drafts(&ui, cx).is_empty());
+    drop(diff);
+    drop(backend);
+    ui.close(cx).await;
+}
+
 #[gpui_kit::test]
 async fn offers_suggestion_with_caret_and_indentation(cx: &mut TestAppContext) {
     let fixture = Fixture::new();

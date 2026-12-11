@@ -1,7 +1,7 @@
-//! One step from the diff: review each PR of the stack with its drafts, verdict and summary, and
-//! merge it if wanted (was `SubmitSheet.tsx`).
+//! One step from the diff: review each PR of the stack with its drafts, verdict and summary, mark
+//! a draft PR ready for review and merge it if wanted (was `SubmitSheet.tsx`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::component::input::{IndentInline, Input, InputEvent, InputState, OutdentInline, Textarea, TextareaState};
@@ -21,7 +21,7 @@ use crate::logic::stack_tree::guides;
 use crate::session::Session;
 use crate::ui::{button, floating, key_label, link_button, palette, status_badge, u, BadgeKind};
 
-gpui_kit::actions!(sheet, [CloseSheet, SubmitAll, ToggleMerge, VerdictComment, VerdictApprove, VerdictChanges, NextField, PrevField]);
+gpui_kit::actions!(sheet, [CloseSheet, SubmitAll, ToggleMerge, ToggleReady, VerdictComment, VerdictApprove, VerdictChanges, NextField, PrevField]);
 
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some("SubmitSheet");
@@ -29,6 +29,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", CloseSheet, ctx),
         KeyBinding::new("secondary-enter", SubmitAll, ctx),
         KeyBinding::new("secondary-shift-m", ToggleMerge, ctx),
+        KeyBinding::new("secondary-shift-r", ToggleReady, ctx),
         KeyBinding::new("secondary-1", VerdictComment, ctx),
         KeyBinding::new("secondary-2", VerdictApprove, ctx),
         KeyBinding::new("secondary-3", VerdictChanges, ctx),
@@ -47,6 +48,13 @@ pub enum SheetEvent {
 enum Result_ {
     Sending,
     Done(Outcome),
+    Error(String),
+}
+
+#[derive(Clone)]
+enum ReadyResult {
+    Sending,
+    Done,
     Error(String),
 }
 
@@ -74,12 +82,13 @@ fn method_label(m: MergeMethod) -> &'static str {
     }
 }
 
-/// Why a PR can't be merged at all (a review can't change it), if so.
-fn merge_blocked(info: &MergeInfo) -> Option<&'static str> {
+/// Why a PR can't be merged at all (a review can't change it), if so. A draft merges once it's
+/// marked ready for review (`ready`: that goes out first).
+fn merge_blocked(info: &MergeInfo, ready: bool) -> Option<&'static str> {
     if !info.open {
         Some("This PR isn't open.")
-    } else if info.draft {
-        Some("Draft PRs can't be merged.")
+    } else if info.draft && !ready {
+        Some("Draft PRs can't be merged: mark it ready for review first.")
     } else if info.methods.is_empty() {
         Some("The repository allows no merge method.")
     } else {
@@ -89,6 +98,10 @@ fn merge_blocked(info: &MergeInfo) -> Option<&'static str> {
 
 /// What submitting will do: merge now when green, otherwise enable auto-merge, and why.
 fn merge_status(info: &MergeInfo) -> String {
+    if info.draft {
+        // Its real state shows only once it's ready.
+        return if info.auto_merge_allowed { "Marked ready first, then merges now if green, else enables auto-merge".into() } else { "Marked ready first, then merges if green".into() };
+    }
     if info.merge_state == "CLEAN" || info.merge_state == "HAS_HOOKS" {
         return "Checks green — merges now".into();
     }
@@ -136,6 +149,9 @@ pub struct SubmitSheet {
     results: HashMap<u64, Result_>,
     merges: HashMap<u64, Merge>,
     merge_results: HashMap<u64, MergeResult>,
+    /// Draft PRs to mark ready for review on submit.
+    ready: HashSet<u64>,
+    ready_results: HashMap<u64, ReadyResult>,
     submitting: bool,
     /// The PR whose field has the focus (keys act on it).
     focused: Option<u64>,
@@ -184,6 +200,8 @@ impl SubmitSheet {
             results: HashMap::new(),
             merges: HashMap::new(),
             merge_results: HashMap::new(),
+            ready: HashSet::new(),
+            ready_results: HashMap::new(),
             submitting: false,
             focused: None,
             menus: Default::default(),
@@ -280,15 +298,37 @@ impl SubmitSheet {
         !self.planned_for(number).is_empty() || self.verdict(number) != Verdict::Comment || !self.summary_text(number, cx).is_empty()
     }
 
+    /// PR `number` is a draft.
+    pub fn is_draft(&self, number: u64) -> bool {
+        self.entry(number).is_some_and(|pr| pr.pr.draft)
+    }
+
+    /// Marking draft PR `number` ready for review was asked for.
+    pub fn wants_ready(&self, number: u64) -> bool {
+        self.ready.contains(&number) && self.is_draft(number)
+    }
+
     /// Merging was asked for and can go ahead (a commit title is needed unless rebasing).
     fn wants_merge(&self, number: u64, cx: &App) -> bool {
+        let ready = self.wants_ready(number);
         self.merges.get(&number).is_some_and(|m| {
-            m.info.as_ref().is_some_and(|info| merge_blocked(info).is_none()) && (m.method == MergeMethod::Rebase || !m.title.read(cx).value().trim().is_empty())
+            m.info.as_ref().is_some_and(|info| merge_blocked(info, ready).is_none()) && (m.method == MergeMethod::Rebase || !m.title.read(cx).value().trim().is_empty())
         })
     }
 
     fn has_work(&self, number: u64, cx: &App) -> bool {
-        self.has_review_work(number, cx) || self.wants_merge(number, cx)
+        self.has_review_work(number, cx) || self.wants_ready(number) || self.wants_merge(number, cx)
+    }
+
+    /// Turns marking draft PR `number` ready for review on or off (nothing for a PR that isn't one).
+    fn toggle_ready(&mut self, number: u64, cx: &mut Context<Self>) {
+        if !self.is_draft(number) {
+            return;
+        }
+        if !self.ready.remove(&number) {
+            self.ready.insert(number);
+        }
+        cx.notify();
     }
 
     /// A field of PR `number` got the focus: keys act on that PR, and its section scrolls into view.
@@ -319,6 +359,10 @@ impl SubmitSheet {
             _ => cx.notify(),
         }));
         self.merges.insert(number, Merge { info: None, error: None, method: MergeMethod::Squash, title, body });
+        // A draft merges only once it's ready for review: that goes with it.
+        if self.is_draft(number) {
+            self.ready.insert(number);
+        }
         let task = self.backend.merge_info(stack_id, index);
         let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -359,6 +403,7 @@ impl SubmitSheet {
             index: usize,
             number: u64,
             review: Option<(Verdict, Option<String>)>,
+            ready: bool,
             merge: Option<MergeRequest>,
         }
         let jobs: Vec<Job> = plan
@@ -375,6 +420,7 @@ impl SubmitSheet {
                     let summary = self.summary_text(n, cx);
                     (self.verdict(n), (!summary.is_empty()).then_some(summary))
                 }),
+                ready: self.wants_ready(n),
                 merge: self.wants_merge(n, cx).then(|| {
                     let m = &self.merges[&n];
                     MergeRequest { method: m.method, title: m.title.read(cx).value().to_string(), body: m.body.read(cx).value().to_string() }
@@ -419,6 +465,39 @@ impl SubmitSheet {
                                 this.results.insert(job.number, Result_::Error(err));
                                 cx.notify();
                             });
+                            done = false;
+                            continue;
+                        }
+                    }
+                }
+                if job.ready {
+                    let _ = this.update(cx, |this, cx| {
+                        this.ready_results.insert(job.number, ReadyResult::Sending);
+                        cx.notify();
+                    });
+                    match backend.mark_ready(job.stack_id.clone(), job.index).await {
+                        Ok(()) => {
+                            let _ = this.update(cx, |this, cx| {
+                                this.ready_results.insert(job.number, ReadyResult::Done);
+                                this.ready.remove(&job.number);
+                                // No longer a draft here either, should anything be left to send.
+                                if let Some(pr) = this.plan.as_mut().and_then(|p| p.prs.iter_mut().find(|pr| pr.pr.number == job.number)) {
+                                    pr.pr.draft = false;
+                                }
+                                if let Some(info) = this.merges.get_mut(&job.number).and_then(|m| m.info.as_mut()) {
+                                    info.draft = false;
+                                }
+                                this.session.update(cx, |s, cx| s.marked_ready(job.number, cx));
+                                cx.notify();
+                            });
+                            said.push(format!("#{} ready for review", job.number));
+                        }
+                        Err(err) => {
+                            let _ = this.update(cx, |this, cx| {
+                                this.ready_results.insert(job.number, ReadyResult::Error(err));
+                                cx.notify();
+                            });
+                            // Not merged while it's still a draft.
                             done = false;
                             continue;
                         }
@@ -502,7 +581,7 @@ impl SubmitSheet {
                 out.push((n, s.focus_handle(cx)));
             }
             if let Some(m) = self.merges.get(&n) {
-                if m.info.as_ref().is_some_and(|info| merge_blocked(info).is_none()) && m.method != MergeMethod::Rebase {
+                if m.info.as_ref().is_some_and(|info| merge_blocked(info, self.wants_ready(n)).is_none()) && m.method != MergeMethod::Rebase {
                     out.push((n, m.title.focus_handle(cx)));
                     out.push((n, m.body.focus_handle(cx)));
                 }
@@ -606,6 +685,8 @@ impl SubmitSheet {
         let can_submit = !self.submitting && self.has_work(number, cx) && !self.blocked(number);
         let verdict_menu = self.menus.get(&format!("verdict-{number}")).filter(|_| !own && !self.submitting);
         let merge_on = self.merges.contains_key(&number);
+        let draft = self.is_draft(number);
+        let ready_on = self.wants_ready(number);
         let summary = self.summaries.get(&number).cloned();
         let weak = cx.entity().downgrade();
         let verdict_tip = if own {
@@ -629,6 +710,7 @@ impl SubmitSheet {
                     .when(!guide.is_empty(), |d| d.child(div().flex_none().font_family(crate::ui::mono_family(cx)).text_color(p.fg_muted).whitespace_nowrap().child(guide)))
                     .child(div().text_color(p.fg_muted).child(format!("#{}", pr.number)))
                     .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().overflow_hidden().text_ellipsis().child(pr.title.clone()))
+                    .when(draft, |d| d.child(status_badge("draft", BadgeKind::Plain, cx).flex_none()))
                     .child(div().text_size(u(12.)).text_color(p.fg_muted).child(format!("{} item{}", planned.len(), if planned.len() == 1 { "" } else { "s" })))
                     .child(
                         div()
@@ -665,6 +747,28 @@ impl SubmitSheet {
                             .child(format!("{verdict_label} ▾"))
                             .when_some(verdict_menu, |d, menu| d.child(deferred(anchored().child(div().mt(u(22.)).child(menu))))),
                     )
+                    .when(draft, |d| {
+                        d.child(
+                            div()
+                                .id(("ready-toggle", index))
+                                .flex()
+                                .items_center()
+                                .gap(u(4.))
+                                .text_size(u(12.))
+                                .map(|d| if self.submitting { d.opacity(0.6) } else { d.cursor_pointer() })
+                                .tooltip({
+                                    let tip = format!("Mark #{} ready for review after submitting ({})", pr.number, key_label("⇧R"));
+                                    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.submitting {
+                                        this.toggle_ready(number, cx)
+                                    }
+                                }))
+                                .child(div().size(u(12.)).rounded(u(3.)).border_1().border_color(p.fg_muted).when(ready_on, |d| d.bg(p.accent)))
+                                .child("Ready for review"),
+                        )
+                    })
                     .child(
                         div()
                             .id(("merge-toggle", index))
@@ -741,6 +845,11 @@ impl SubmitSheet {
                     }
                 }
             }))
+            .children(self.ready_results.get(&number).map(|r| match r {
+                ReadyResult::Sending => note("Marking ready for review…", &p),
+                ReadyResult::Error(m) => div().text_size(u(12.)).text_color(p.del_fg).child(format!("Still a draft: {m}")).into_any_element(),
+                ReadyResult::Done => div().text_size(u(12.)).text_color(p.add_fg).child("Ready for review ✓").into_any_element(),
+            }))
             .children(self.merge_results.get(&number).map(|r| match r {
                 MergeResult::Sending => note("Merging…", &p),
                 MergeResult::Error(m) => div().text_size(u(12.)).text_color(p.del_fg).child(format!("Not merged: {m}")).into_any_element(),
@@ -760,7 +869,7 @@ impl SubmitSheet {
             return Some(div().text_size(u(12.)).text_color(p.del_fg).child(format!("Can't check how #{number} merges: {error}")).into_any_element());
         }
         let Some(info) = merge.info.clone() else { return Some(note(&format!("Checking how #{number} merges…"), &p)) };
-        let blocked = merge_blocked(&info);
+        let blocked = merge_blocked(&info, self.wants_ready(number));
         let elsewhere = info.base_ref != info.default_branch;
         let method = merge.method;
         let (title, body) = (merge.title.clone(), merge.body.clone());
@@ -872,6 +981,13 @@ impl Render for SubmitSheet {
                     }
                 }
             }))
+            .on_action(cx.listener(|this, _: &ToggleReady, _, cx| {
+                if !this.submitting {
+                    if let Some(number) = this.focused.or_else(|| this.on_screen().first().copied()) {
+                        this.toggle_ready(number, cx);
+                    }
+                }
+            }))
             .on_action(cx.listener(|this, _: &VerdictComment, _, cx| this.set_verdict(Verdict::Comment, cx)))
             .on_action(cx.listener(|this, _: &VerdictApprove, _, cx| this.set_verdict(Verdict::Approve, cx)))
             .on_action(cx.listener(|this, _: &VerdictChanges, _, cx| this.set_verdict(Verdict::RequestChanges, cx)))
@@ -944,10 +1060,11 @@ impl Render for SubmitSheet {
                         .border_t_1()
                         .border_color(p.border)
                         .child(div().flex_1().min_w(px(0.)).whitespace_normal().text_size(u(11.)).text_color(p.fg_muted).child(format!(
-                            "{} comment · {} approve · {} request changes · {} merge · ⇥ next field · ↵ submit PR · {} all",
+                            "{} comment · {} approve · {} request changes · {} ready for review · {} merge · ⇥ next field · ↵ submit PR · {} all",
                             key_label("1"),
                             key_label("2"),
                             key_label("3"),
+                            key_label("⇧R"),
                             key_label("⇧M"),
                             key_label("↵")
                         )))
