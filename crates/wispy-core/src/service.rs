@@ -469,6 +469,11 @@ impl PrService {
         crate::merge::merge(&self.github, &snapshot.pr_ref(index), &snapshot.heads[index], request).await
     }
 
+    /// Marks stack PR `index` ready for review (it was a draft).
+    pub async fn mark_ready(&self, snapshot: &StackSnapshot, index: usize) -> Result<()> {
+        crate::merge::mark_ready(&self.github, &snapshot.pr_ref(index)).await
+    }
+
     /// Settles drafts of stack PR `index` whose previous submit had an unknown outcome.
     pub async fn reconcile(&self, snapshot: &StackSnapshot, index: usize) -> Result<()> {
         let pr = snapshot.pr_ref(index);

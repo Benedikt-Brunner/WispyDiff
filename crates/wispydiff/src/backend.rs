@@ -1087,6 +1087,18 @@ impl Backend {
         async move { task.await.map_err(|e| e.to_string())? }
     }
 
+    /// Marks a draft stack PR ready for review.
+    pub fn mark_ready(self: &Arc<Self>, stack_id: String, pr_index: usize) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let backend = self.clone();
+        let task = self.runtime().spawn(async move {
+            let (snapshot, service) = (backend.snapshot_of(&stack_id)?, backend.service()?);
+            service.mark_ready(&snapshot, pr_index).await.map_err(|e| e.to_string())?;
+            backend.refresh_inbox();
+            Ok(())
+        });
+        async move { task.await.map_err(|e| e.to_string())? }
+    }
+
     /// Merges a stack PR at its reviewed head: at once when green, otherwise by enabling auto-merge.
     pub fn merge_pr(
         self: &Arc<Self>,

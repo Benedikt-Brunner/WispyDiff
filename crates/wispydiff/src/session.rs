@@ -711,6 +711,14 @@ impl Session {
         }
     }
 
+    /// The submit sheet marked draft PR `number` of the open stack ready for review.
+    pub fn marked_ready(&mut self, number: u64, cx: &mut Context<Self>) {
+        if let Some(pr) = self.stack.as_mut().and_then(|s| s.prs.iter_mut().find(|p| p.number == number)) {
+            pr.draft = false;
+            cx.notify();
+        }
+    }
+
     /// After the submit sheet sent something: drafts and threads changed; a newer stack waits.
     pub fn after_submit(&mut self, fresh: OpenedStack, done: bool, message: String, cx: &mut Context<Self>) {
         if done {

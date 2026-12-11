@@ -1,5 +1,6 @@
 //! Merging a PR from the submit sheet: at once when its checks are green, otherwise by enabling
-//! auto-merge, with the merge method the repository allows and a commit message to edit.
+//! auto-merge, with the merge method the repository allows and a commit message to edit. A draft
+//! is marked ready for review from there too.
 
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +87,12 @@ const AUTO_MERGE_MUTATION: &str = "mutation($id: ID!, $method: PullRequestMergeM
   }
 }";
 
+const READY_MUTATION: &str = "mutation($id: ID!) {
+  markPullRequestReadyForReview(input: { pullRequestId: $id }) {
+    pullRequest { isDraft }
+  }
+}";
+
 /// What the sheet needs to offer merging `pr`.
 pub async fn info(github: &GitHubClient, pr: &PrRef) -> Result<MergeInfo> {
     let data = github
@@ -153,6 +160,18 @@ pub async fn merge(github: &GitHubClient, pr: &PrRef, head: &str, request: &Merg
     }
     github.graphql(AUTO_MERGE_MUTATION, variables).await?;
     Ok(MergeOutcome::AutoMergeEnabled)
+}
+
+/// Marks draft `pr` ready for review. One that already is (marked elsewhere) is left as it is.
+pub async fn mark_ready(github: &GitHubClient, pr: &PrRef) -> Result<()> {
+    let info = info(github, pr).await?;
+    if !info.open {
+        return Err(Error::GitHub(format!("#{} is not open", pr.number)));
+    }
+    if info.draft {
+        github.graphql(READY_MUTATION, serde_json::json!({ "id": info.id })).await?;
+    }
+    Ok(())
 }
 
 fn describe(info: &MergeInfo) -> String {

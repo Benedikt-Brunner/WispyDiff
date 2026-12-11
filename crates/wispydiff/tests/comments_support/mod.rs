@@ -259,6 +259,8 @@ pub fn secondary(key: &str) -> &'static str {
         (false, "3") => "ctrl-3",
         (true, "shift-m") => "cmd-shift-m",
         (false, "shift-m") => "ctrl-shift-m",
+        (true, "shift-r") => "cmd-shift-r",
+        (false, "shift-r") => "ctrl-shift-r",
         _ => panic!("key {key}"),
     }
 }

@@ -23,10 +23,32 @@ fn info_json(merge_state: &str, auto_merge_allowed: bool) -> serde_json::Value {
 }
 
 async fn mount_info(server: &MockServer, merge_state: &str, auto_merge_allowed: bool) {
+    mount_info_json(server, info_json(merge_state, auto_merge_allowed)).await;
+}
+
+async fn mount_info_json(server: &MockServer, json: serde_json::Value) {
     Mock::given(method("POST"))
         .and(path("/graphql"))
         .and(body_string_contains("viewerDefaultMergeMethod"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(info_json(merge_state, auto_merge_allowed)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json))
+        .mount(server)
+        .await;
+}
+
+fn draft_info_json(draft: bool, state: &str) -> serde_json::Value {
+    let mut json = info_json("DRAFT", true);
+    json["data"]["repository"]["pullRequest"]["isDraft"] = serde_json::json!(draft);
+    json["data"]["repository"]["pullRequest"]["state"] = serde_json::json!(state);
+    json
+}
+
+async fn mount_ready(server: &MockServer, times: u64) {
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("markPullRequestReadyForReview"))
+        .and(body_partial_json(serde_json::json!({ "variables": { "id": "PR_node12" } })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": { "markPullRequestReadyForReview": { "pullRequest": { "isDraft": false } } } })))
+        .expect(times)
         .mount(server)
         .await;
 }
@@ -123,4 +145,38 @@ async fn refuses_a_method_the_repo_disallows() {
     let error = merge::merge(&client, &pr_ref(), "abc123", &rebase).await.unwrap_err();
 
     assert!(error.to_string().contains("doesn't allow rebase merges"), "{error}");
+}
+
+#[tokio::test]
+async fn marks_a_draft_ready_for_review() {
+    let server = MockServer::start().await;
+    mount_info_json(&server, draft_info_json(true, "OPEN")).await;
+    mount_ready(&server, 1).await;
+
+    let client = GitHubClient::new(server.uri(), "token").unwrap();
+    let info = merge::info(&client, &pr_ref()).await.unwrap();
+    assert!(info.draft);
+    merge::mark_ready(&client, &pr_ref()).await.unwrap();
+}
+
+#[tokio::test]
+async fn leaves_a_pr_marked_ready_elsewhere_alone() {
+    let server = MockServer::start().await;
+    mount_info_json(&server, draft_info_json(false, "OPEN")).await;
+    mount_ready(&server, 0).await;
+
+    let client = GitHubClient::new(server.uri(), "token").unwrap();
+    merge::mark_ready(&client, &pr_ref()).await.unwrap();
+}
+
+#[tokio::test]
+async fn refuses_to_mark_a_closed_draft_ready() {
+    let server = MockServer::start().await;
+    mount_info_json(&server, draft_info_json(true, "CLOSED")).await;
+    mount_ready(&server, 0).await;
+
+    let client = GitHubClient::new(server.uri(), "token").unwrap();
+    let error = merge::mark_ready(&client, &pr_ref()).await.unwrap_err();
+
+    assert!(error.to_string().contains("not open"), "{error}");
 }
