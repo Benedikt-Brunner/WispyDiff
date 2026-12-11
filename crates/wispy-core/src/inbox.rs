@@ -21,7 +21,7 @@ pub struct InboxPr {
     pub updated_at: String,
     /// The user's review is requested.
     pub requested: bool,
-    /// The user opened it.
+    /// The user opened it. (Neither: a PR the user reviewed before, GitHub's `reviewed-by:@me`.)
     pub authored: bool,
     /// The user's latest submitted review on GitHub (from any client).
     #[serde(default)]

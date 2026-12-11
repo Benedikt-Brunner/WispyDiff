@@ -100,7 +100,7 @@ fn merges_requested_and_authored_results() {
 }
 
 #[tokio::test]
-async fn searches_review_requests_and_authored_prs() {
+async fn searches_review_requests_authored_and_reviewed_prs() {
     let server = MockServer::start().await;
     let node = |number: u64| {
         serde_json::json!({
@@ -119,12 +119,18 @@ async fn searches_review_requests_and_authored_prs() {
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": { "search": { "nodes": [node(2), node(3)] } } })))
         .mount(&server)
         .await;
+    // PRs the user reviewed: GitHub no longer lists them as requested.
+    Mock::given(path("/graphql"))
+        .and(body_string_contains("reviewed-by:@me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": { "search": { "nodes": [node(1), node(4)] } } })))
+        .mount(&server)
+        .await;
 
     let github = GitHubClient::new(server.uri(), "t").unwrap();
     let mut prs = github.inbox().await.unwrap();
     prs.sort_by_key(|p| p.number);
     let flags: Vec<(u64, bool, bool)> = prs.iter().map(|p| (p.number, p.requested, p.authored)).collect();
-    assert_eq!(flags, vec![(1, true, false), (2, true, true), (3, false, true)]);
+    assert_eq!(flags, vec![(1, true, false), (2, true, true), (3, false, true), (4, false, false)]);
 }
 
 #[tokio::test]
@@ -150,6 +156,11 @@ async fn search_results_carry_my_latest_submitted_review() {
         .await;
     Mock::given(path("/graphql"))
         .and(body_string_contains("author:@me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": { "search": { "nodes": [] } } })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/graphql"))
+        .and(body_string_contains("reviewed-by:@me"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": { "search": { "nodes": [] } } })))
         .mount(&server)
         .await;
@@ -282,6 +293,7 @@ async fn prefetching_makes_a_group_ready_and_finished_prs_are_evicted() {
     });
     Mock::given(path("/graphql")).and(body_string_contains("review-requested")).respond_with(search(serde_json::json!([node]))).mount(&server).await;
     Mock::given(path("/graphql")).and(body_string_contains("author:@me")).respond_with(search(serde_json::json!([]))).mount(&server).await;
+    Mock::given(path("/graphql")).and(body_string_contains("reviewed-by:@me")).respond_with(search(serde_json::json!([]))).mount(&server).await;
 
     let data = tempfile::tempdir().unwrap();
     let service = PrService::new(
@@ -360,6 +372,7 @@ async fn a_stopped_service_skips_prefetching() {
     });
     Mock::given(path("/graphql")).and(body_string_contains("review-requested")).respond_with(search(serde_json::json!([node]))).mount(&server).await;
     Mock::given(path("/graphql")).and(body_string_contains("author:@me")).respond_with(search(serde_json::json!([]))).mount(&server).await;
+    Mock::given(path("/graphql")).and(body_string_contains("reviewed-by:@me")).respond_with(search(serde_json::json!([]))).mount(&server).await;
 
     let data = tempfile::tempdir().unwrap();
     let service = PrService::new(

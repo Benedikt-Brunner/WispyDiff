@@ -282,11 +282,17 @@ impl GitHubClient {
         Ok(comments.iter().filter_map(|c| c["body"].as_str().map(str::to_string)).collect())
     }
 
-    /// Open PRs where the user's review is requested, and open PRs they authored.
+    /// Open PRs where the user's review is requested, open PRs they authored, and open PRs they
+    /// reviewed (GitHub drops the request once they review, so those would leave the inbox).
     pub async fn inbox(&self) -> Result<Vec<crate::inbox::InboxPr>> {
         let mut prs = Vec::new();
-        for (query, requested) in [("is:pr is:open archived:false review-requested:@me", true), ("is:pr is:open archived:false author:@me", false)] {
-            prs.extend(self.search(query, requested).await?);
+        let queries = [
+            ("is:pr is:open archived:false review-requested:@me", true, false),
+            ("is:pr is:open archived:false author:@me", false, true),
+            ("is:pr is:open archived:false reviewed-by:@me", false, false),
+        ];
+        for (query, requested, authored) in queries {
+            prs.extend(self.search(query, requested, authored).await?);
         }
         Ok(crate::inbox::merge(prs))
     }
@@ -298,10 +304,10 @@ impl GitHubClient {
         for repo in repos {
             query.push_str(&format!(" repo:{repo}"));
         }
-        self.search(&query, false).await
+        self.search(&query, false, false).await
     }
 
-    async fn search(&self, query: &str, requested: bool) -> Result<Vec<crate::inbox::InboxPr>> {
+    async fn search(&self, query: &str, requested: bool, authored: bool) -> Result<Vec<crate::inbox::InboxPr>> {
         let data = self.graphql(SEARCH_QUERY, serde_json::json!({ "q": query })).await?;
         let mut prs = Vec::new();
         for node in data["search"]["nodes"].as_array().into_iter().flatten() {
@@ -319,7 +325,7 @@ impl GitHubClient {
                 head_sha: text("headRefOid"),
                 updated_at: text("updatedAt"),
                 requested,
-                authored: !requested,
+                authored,
                 my_review: parse_my_review(&node["viewerLatestReview"]),
                 body_html: text("bodyHTML"),
                 auto_merge: !node["autoMergeRequest"].is_null(),

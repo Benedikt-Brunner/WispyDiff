@@ -1,6 +1,7 @@
-//! Home: review requests and your own PRs, grouped into stacks. j/k to move, Enter to open,
-//! Space/e to collapse a stack, r to refresh, i (or a right-click) for a PR's description, f to
-//! find PRs by number, title or branch.
+//! Home: review requests, your own PRs and PRs you reviewed, grouped into stacks, each group in
+//! one tab (Open, Reviewed, New changes, Waiting; 1–4 or Tab/⇧Tab). j/k to move, Enter to open,
+//! Space/e to collapse a stack, w to mark it waiting, r to refresh, i (or a right-click) for a
+//! PR's description, f to find PRs by number, title or branch (in every tab).
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -16,12 +17,16 @@ use wispy_core::inbox::InboxPr;
 use wispy_core::service::{InboxEntry, PrProgress};
 
 use crate::backend::RefreshProgress;
+use crate::logic::inbox_tabs::{self, changed_since, up_to_date, Section, Tab};
 use crate::logic::stack_tree::guides;
 use crate::logic::time::{ago, exact_local, now_unix};
 use crate::settings;
 use crate::ui::{key_label, link_button, palette, status_badge, u, wordmark, BadgeKind};
 
-gpui_kit::actions!(inbox, [Down, Up, Open, Toggle, Refresh, Describe, Find]);
+gpui_kit::actions!(
+    inbox,
+    [Down, Up, Open, Toggle, Refresh, Describe, Find, Wait, NextTab, PrevTab, ShowOpen, ShowReviewed, ShowNewChanges, ShowWaiting]
+);
 
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some("Inbox && !Input");
@@ -36,6 +41,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("r", Refresh, ctx),
         KeyBinding::new("i", Describe, ctx),
         KeyBinding::new("f", Find, ctx),
+        KeyBinding::new("w", Wait, ctx),
+        KeyBinding::new("tab", NextTab, ctx),
+        KeyBinding::new("shift-tab", PrevTab, ctx),
+        KeyBinding::new("1", ShowOpen, ctx),
+        KeyBinding::new("2", ShowReviewed, ctx),
+        KeyBinding::new("3", ShowNewChanges, ctx),
+        KeyBinding::new("4", ShowWaiting, ctx),
     ]);
 }
 
@@ -51,16 +63,17 @@ fn group_key(entry: &InboxEntry) -> String {
 }
 
 fn pr_label(pr: &InboxPr) -> String {
-    format!("{}#{}", pr.repo, pr.number)
+    inbox_tabs::label(pr)
 }
 
-/// Reviewed or marked at the PR's current head.
-fn up_to_date(p: &PrProgress) -> bool {
-    (p.review.is_some() && !p.changed_since_review) || (p.marked && !p.changed_since_marked)
-}
-
-fn changed_since(p: &PrProgress) -> bool {
-    (p.review.is_some() || p.marked) && !up_to_date(p)
+/// What a tab with nothing in it says.
+fn empty_hint(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Open => "Nothing to review",
+        Tab::Reviewed => "Nothing reviewed at its current head",
+        Tab::NewChanges => "Nothing changed since you reviewed it",
+        Tab::Waiting => "Nothing waiting · w on a stack marks it waiting",
+    }
 }
 
 fn review_label(review: &str) -> String {
@@ -78,6 +91,10 @@ pub struct Inbox {
     pub online: Option<bool>,
     pub refreshing: Option<RefreshProgress>,
     collapsed: HashSet<String>,
+    /// The tab shown.
+    tab: Tab,
+    /// Groups marked waiting (`w`), as `owner/repo#N@head` (see [`inbox_tabs`]).
+    waiting: HashSet<String>,
     /// The selected item: a PR label, or a collapsed stack as `group:<key>`.
     selected_id: Option<String>,
     /// The find box (`f`) while it's open, and what's typed in it.
@@ -109,6 +126,8 @@ impl Inbox {
             online: None,
             refreshing: None,
             collapsed: settings::list(cx, "inboxCollapsed").into_iter().collect(),
+            tab: Tab::from_id(&settings::pref(cx, "inboxTab", &Tab::ALL.map(Tab::id), "open")),
+            waiting: settings::list(cx, "inboxWaiting").into_iter().collect(),
             selected_id: None,
             search: None,
             query: String::new(),
@@ -135,6 +154,65 @@ impl Inbox {
 
     pub fn query(&self) -> &str {
         &self.query
+    }
+
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    /// Each group's tab, as its key (for tests).
+    pub fn tabs(&self) -> Vec<(String, Tab)> {
+        self.entries.iter().map(|e| (group_key(e), self.tab_of(e))).collect()
+    }
+
+    fn tab_of(&self, entry: &InboxEntry) -> Tab {
+        inbox_tabs::tab(entry, &self.waiting)
+    }
+
+    /// The groups the current tab shows, in order (the Open tab: review requests, then your
+    /// own), each with its section in the Open tab.
+    fn in_tab(&self) -> Vec<(usize, Option<Section>)> {
+        let mut shown: Vec<(usize, Option<Section>)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| self.tab_of(e) == self.tab)
+            .map(|(i, e)| (i, (self.tab == Tab::Open).then(|| inbox_tabs::section(e))))
+            .collect();
+        // Stable: most recent activity first within each section.
+        shown.sort_by_key(|(_, section)| *section);
+        shown
+    }
+
+    fn show_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        settings::set_pref(cx, "inboxTab", tab.id());
+        self.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    /// `w`: the selected item's group is waiting (or not any more). The selection stays at its
+    /// place in the list when the group leaves the tab.
+    fn wait(&mut self, _: &Wait, _: &mut Window, cx: &mut Context<Self>) {
+        let items = self.items();
+        let at = self.selected(&items);
+        let Some(index) = items.get(at).and_then(|current| self.entry_of(current)) else { return };
+        self.toggle_waiting(index, cx);
+        let items = self.items();
+        if !self.selected_id.as_ref().is_some_and(|id| items.contains(id)) {
+            self.selected_id = items.get(at.min(items.len().saturating_sub(1))).cloned();
+        }
+    }
+
+    fn toggle_waiting(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.waiting = inbox_tabs::toggle_waiting(&self.entries, index, &self.waiting);
+        let mut marks: Vec<String> = self.waiting.iter().cloned().collect();
+        marks.sort();
+        settings::set_list(cx, "inboxWaiting", marks);
+        cx.notify();
     }
 
     /// What the find box leaves (none while nothing is typed).
@@ -241,13 +319,15 @@ impl Inbox {
         })
     }
 
-    /// What j/k move over: each PR, or a collapsed stack as a whole.
+    /// What j/k move over: each PR of the tab, or a collapsed stack as a whole (while finding:
+    /// the matches, from every tab).
     fn items(&self) -> Vec<String> {
         if let Some(found) = self.found() {
             return found.iter().flat_map(|(index, prs, _)| prs.iter().map(|&i| pr_label(&self.entries[*index].group.prs[i]))).collect();
         }
-        self.entries
-            .iter()
+        self.in_tab()
+            .into_iter()
+            .map(|(index, _)| &self.entries[index])
             .flat_map(|e| {
                 let key = group_key(e);
                 if self.collapsed.contains(&key) && e.group.prs.len() > 1 {
@@ -380,6 +460,13 @@ impl Render for Inbox {
             .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(Self::describe))
             .on_action(cx.listener(Self::find))
+            .on_action(cx.listener(Self::wait))
+            .on_action(cx.listener(|this, _: &NextTab, _, cx| this.show_tab(this.tab.step(true), cx)))
+            .on_action(cx.listener(|this, _: &PrevTab, _, cx| this.show_tab(this.tab.step(false), cx)))
+            .on_action(cx.listener(|this, _: &ShowOpen, _, cx| this.show_tab(Tab::Open, cx)))
+            .on_action(cx.listener(|this, _: &ShowReviewed, _, cx| this.show_tab(Tab::Reviewed, cx)))
+            .on_action(cx.listener(|this, _: &ShowNewChanges, _, cx| this.show_tab(Tab::NewChanges, cx)))
+            .on_action(cx.listener(|this, _: &ShowWaiting, _, cx| this.show_tab(Tab::Waiting, cx)))
             // The find box takes ↑/↓/Esc itself: the list needs them first.
             .capture_action(cx.listener(|this, _: &gpui_kit::component::input::MoveDown, window, cx| {
                 if this.search.is_some() {
@@ -406,7 +493,7 @@ impl Render for Inbox {
             let hint = if self.online == Some(false) {
                 "Offline — no cached inbox yet".to_string()
             } else {
-                format!("Nothing waiting for you · {} to open any pull request", key_label("K"))
+                format!("Your inbox is empty · {} to open any pull request", key_label("K"))
             };
             return root
                 .flex()
@@ -429,17 +516,33 @@ impl Render for Inbox {
             format!("{n} group{}", if n == 1 { "" } else { "s" })
         };
         let mono = crate::ui::mono_family(cx);
-        // While finding: the groups with matches, best first, and only their matching PRs.
+        // While finding: the groups with matches (from every tab), best first, and only their
+        // matching PRs. Otherwise the tab's groups, the Open tab's in two sections.
         let found = self.found();
         let filtering = found.is_some();
-        let shown: Vec<(usize, Option<Vec<usize>>)> = match found {
-            Some(found) => found.into_iter().map(|(index, prs, _)| (index, Some(prs))).collect(),
-            None => (0..self.entries.len()).map(|index| (index, None)).collect(),
+        let shown: Vec<(usize, Option<Vec<usize>>, Option<Section>)> = match found {
+            Some(found) => found.into_iter().map(|(index, prs, _)| (index, Some(prs), None)).collect(),
+            None => self.in_tab().into_iter().map(|(index, section)| (index, None, section)).collect(),
         };
         let nothing_found = filtering && shown.is_empty();
+        let tab_empty = !filtering && shown.is_empty();
         let find = self.render_find(cx);
-        let groups = shown.into_iter().map(|(index, only)| {
+        let tabs = self.render_tabs(filtering, cx);
+        let selected_entry = selected.as_deref().and_then(|id| self.entry_of(id));
+        let mut section_shown = None;
+        let groups = shown.into_iter().map(|(index, only, section)| {
+            let section_head = (section.is_some() && section != section_shown).then(|| {
+                section_shown = section;
+                div()
+                    .px(u(12.))
+                    .pt(u(if section == Some(Section::Requested) { 2. } else { 10. }))
+                    .text_size(u(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.fg_muted)
+                    .child(section.map(Section::label).unwrap_or_default().to_uppercase())
+            });
             let entry = &self.entries[index];
+            let group_tab = self.tab_of(entry);
             let key = group_key(entry);
             let stack = entry.group.prs.len() > 1;
             let collapsed = stack && !filtering && self.collapsed.contains(&key);
@@ -502,7 +605,26 @@ impl Render for Inbox {
                         cx,
                     ))
                 })
+                // Found in another tab: which.
+                .when(filtering && group_tab != self.tab, |d| d.child(status_badge(group_tab.label(), BadgeKind::Plain, cx)))
                 .child(div().flex_1())
+                .when(selected_entry == Some(index), |d| {
+                    let text = if group_tab == Tab::Waiting { "stop waiting (w)" } else { "mark waiting (w)" };
+                    d.child(
+                        link_button(text, cx)
+                            .id(SharedString::from(format!("inbox-wait-{key}")))
+                            .flex_none()
+                            .tooltip(tip(if group_tab == Tab::Waiting {
+                                "Back to its tab"
+                            } else {
+                                "Set aside until a PR by others in it changes"
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_waiting(index, cx);
+                            })),
+                    )
+                })
                 .when_some(entry.fetched_at, |d, fetched| {
                     d.child(
                         div()
@@ -610,7 +732,13 @@ impl Render for Inbox {
                         })
                         .child(div().flex_shrink(100.).min_w(px(0.)).overflow_hidden().text_ellipsis().text_size(u(12.)).text_color(p.fg_muted).whitespace_nowrap().child(format!(
                             "{} · {} · {} ← {}",
-                            if pr.requested { "review requested" } else { "yours" },
+                            if pr.authored {
+                                "yours"
+                            } else if pr.requested {
+                                "review requested"
+                            } else {
+                                "you reviewed"
+                            },
                             pr.author,
                             pr.base_ref,
                             pr.head_ref
@@ -630,8 +758,9 @@ impl Render for Inbox {
                         })
                 }))
             });
-            div().flex().flex_col().gap(u(2.)).child(head).children(prs)
+            div().flex().flex_col().gap(u(2.)).children(section_head).child(head).children(prs)
         });
+        let groups: Vec<_> = groups.collect();
         root.relative().child(
             div().id("inbox-scroll").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(
                 div()
@@ -667,7 +796,9 @@ impl Render for Inbox {
                                 )
                             }),
                     )
+                    .child(tabs)
                     .children(groups)
+                    .when(tab_empty, |d| d.child(div().px(u(12.)).py(u(8.)).text_size(u(13.)).text_color(p.fg_muted).child(empty_hint(self.tab))))
                     .when(nothing_found, |d| {
                         d.child(div().px(u(12.)).py(u(8.)).text_size(u(13.)).text_color(p.fg_muted).child(format!("No PR matches “{}”", self.query.trim())))
                     }),
@@ -679,6 +810,48 @@ impl Render for Inbox {
 }
 
 impl Inbox {
+    /// The tabs, each with how many groups it holds (dimmed while finding: matches come from
+    /// every tab).
+    fn render_tabs(&self, filtering: bool, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let p = palette(cx).clone();
+        let mut counts = std::collections::HashMap::new();
+        for entry in &self.entries {
+            *counts.entry(self.tab_of(entry)).or_insert(0usize) += 1;
+        }
+        div()
+            .flex()
+            .items_end()
+            .gap(u(18.))
+            .px(u(12.))
+            .border_b_1()
+            .border_color(p.border)
+            .when(filtering, |d| d.opacity(0.5))
+            .children(Tab::ALL.into_iter().enumerate().map(|(i, tab)| {
+                let active = tab == self.tab;
+                let count = counts.get(&tab).copied().unwrap_or(0);
+                div()
+                    .id(SharedString::from(format!("inbox-tab-{}", tab.id())))
+                    .flex()
+                    .items_center()
+                    .gap(u(6.))
+                    .pb(u(6.))
+                    .mb(px(-1.))
+                    .border_b_2()
+                    .border_color(if active { p.accent } else { gpui_kit::transparent_black() })
+                    .text_size(u(13.))
+                    .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .text_color(if active { p.fg } else { p.fg_muted })
+                    .cursor_pointer()
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(format!("{} ({}, or Tab / ⇧Tab)", tab.label(), i + 1)).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_tab(tab, cx)))
+                    .child(tab.label())
+                    .when(count > 0, |d| d.child(div().text_size(u(11.)).text_color(p.fg_muted).child(count.to_string())))
+            }))
+            .into_any_element()
+    }
+
     /// The find box, floating at the right of the heading so nothing moves when it opens; a
     /// "find (f)" link in its place while it's closed.
     fn render_find(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {

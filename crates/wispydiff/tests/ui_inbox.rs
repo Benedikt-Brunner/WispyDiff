@@ -493,3 +493,61 @@ async fn offline_prefetched_pr_accepts_draft_and_failed_preparation_keeps_it(
     drop(backend);
     ui.close(cx).await;
 }
+
+/// Each group sits in one tab: a review at the head moves it to Reviewed, a push since the
+/// review to New changes, and `w` sets it aside in Waiting until `w` brings it back.
+#[gpui_kit::test]
+async fn tabs_sort_groups_by_where_you_stand_and_w_sets_one_aside(cx: &mut TestAppContext) {
+    use wispydiff::logic::inbox_tabs::Tab;
+    let fixture = Fixture::new();
+    let backend = Backend::with_github(fixture.data.path().into(), fixture.api(), "fixture-token".into());
+    let ui = Ui::new(backend.clone(), cx);
+    ui.home(cx).await;
+    let inbox = ui.app.read_with(cx, |a, _| a.inbox_view().clone());
+    let listed = |cx: &mut TestAppContext| inbox.read_with(cx, |i, _| i.listed());
+    let numbers = |prs: &[u64]| prs.iter().map(|n| format!("wispy/fixture#{n}")).collect::<Vec<_>>();
+    assert_eq!(inbox.read_with(cx, |i, _| i.tab()), Tab::Open);
+    // Most recent activity first.
+    assert_eq!(listed(cx), numbers(&[5, 1, 2, 3, 4]));
+
+    // Reviewed on GitHub: #5 at its head, #2 before its last push.
+    fixture.get("/__reviewed/5/head");
+    fixture.get("/__reviewed/2/0000000000000000000000000000000000000000");
+    ui.press(cx, "r");
+    let expected = vec![("wispy/fixture#1".to_string(), Tab::NewChanges), ("wispy/fixture#5".to_string(), Tab::Reviewed)];
+    ui.wait(cx, |cx| {
+        let mut tabs = inbox.read(cx).tabs();
+        tabs.sort_by(|a, b| a.0.cmp(&b.0));
+        tabs == expected
+    })
+    .await;
+    assert!(listed(cx).is_empty(), "nothing left to review");
+    let reviewed = ui.session.read_with(cx, |s, _| s.inbox.iter().flat_map(|e| &e.group.prs).find(|p| p.number == 5).cloned().unwrap());
+    assert!(!reviewed.requested && !reviewed.authored, "kept in the inbox once the request is settled");
+    ui.press(cx, "2");
+    assert_eq!(listed(cx), numbers(&[5]));
+    ui.press(cx, "3");
+    assert_eq!(listed(cx), numbers(&[1, 2, 3, 4]));
+
+    // `w` sets the selected stack aside; the selection stays in the (now empty) tab.
+    ui.press(cx, "j w");
+    assert!(listed(cx).is_empty());
+    assert_eq!(backend.prefs().get_list("inboxWaiting").len(), 4);
+    ui.press(cx, "tab");
+    assert_eq!(inbox.read_with(cx, |i, _| i.tab()), Tab::Waiting);
+    assert_eq!(listed(cx), numbers(&[1, 2, 3, 4]));
+    assert_eq!(backend.prefs().get_str("inboxTab", &["waiting"], "none"), "waiting", "the tab is remembered");
+    // Finding looks in every tab.
+    ui.press(cx, "f");
+    ui.input(cx, "solo");
+    assert_eq!(listed(cx), numbers(&[5]));
+    ui.press(cx, "escape");
+    // `w` again: back where it was.
+    ui.press(cx, "w");
+    assert!(listed(cx).is_empty());
+    assert!(backend.prefs().get_list("inboxWaiting").is_empty());
+    ui.press(cx, "shift-tab");
+    assert_eq!(listed(cx), numbers(&[1, 2, 3, 4]));
+    drop(backend);
+    ui.close(cx).await;
+}
