@@ -2,8 +2,8 @@
 //! it so (until its PRs move), New changes when a PR moved since the user reviewed or marked it,
 //! Reviewed when every PR is reviewed at its current head, otherwise Open.
 //!
-//! What decides is the group's PRs by others; a group of only the user's own PRs stays Open (or
-//! Waiting). Waiting is kept as `owner/repo#N@head` marks: the group stays waiting while every
+//! What decides is the group's PRs by others; a group of only the user's own PRs is Reviewed
+//! while each is marked at its current head, otherwise Open (or Waiting). Waiting is kept as `owner/repo#N@head` marks: the group stays waiting while every
 //! deciding PR is still at the head it was marked at (the user's own: still there at all), so a
 //! push from the author brings it back.
 
@@ -149,7 +149,10 @@ pub fn tab(entry: &InboxEntry, marks: &HashSet<String>) -> Tab {
     }
     let prs = &entry.group.prs;
     if prs.iter().all(|p| p.authored) {
-        return Tab::Open;
+        // Your own PRs: only your `M` mark counts (your comments on them aren't a review), and
+        // your own pushes just bring the group back to Open.
+        let marked = (0..prs.len()).all(|i| entry.progress.get(i).is_some_and(|p| p.marked && !p.changed_since_marked));
+        return if marked { Tab::Reviewed } else { Tab::Open };
     }
     let deciding = deciding(entry);
     let progress = |i: usize| entry.progress.get(i);
@@ -214,6 +217,14 @@ mod tests {
         assert_eq!(section(&mixed), Section::Requested);
         let mine = entry(vec![(pr(1, "a", false, true), progress(false, false))]);
         assert_eq!((tab(&mine, &none), section(&mine)), (Tab::Open, Section::Yours));
+        // My own PR: commenting on it isn't a review, marking it is; my push brings it back.
+        let commented = entry(vec![(pr(1, "a", false, true), progress(true, false))]);
+        assert_eq!(tab(&commented, &none), Tab::Open);
+        let marked = PrProgress { review: None, changed_since_review: false, marked: true, changed_since_marked: false };
+        let mine_marked = entry(vec![(pr(1, "a", false, true), marked.clone())]);
+        assert_eq!(tab(&mine_marked, &none), Tab::Reviewed);
+        let mine_pushed = entry(vec![(pr(1, "a", false, true), PrProgress { changed_since_marked: true, ..marked })]);
+        assert_eq!(tab(&mine_pushed, &none), Tab::Open);
     }
 
     #[test]
