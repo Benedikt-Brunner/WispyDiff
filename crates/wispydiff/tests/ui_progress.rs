@@ -238,3 +238,38 @@ async fn since_view_excludes_unchanged_comment_file_and_restores_draft(cx: &mut 
     ui.wait(cx, "restored draft", |cx| ui.diff(cx).read(cx).items_by_key.values().any(|i| matches!(&i.kind, wispydiff::diff::CommentKind::Draft(d) if d.path.as_deref()==Some(path.as_str()) && d.draft.body=="Still needed?"))).await;
     ui.close(cx).await;
 }
+
+// New commits on one PR of a stack: its chip in the stack bar is marked, the title bar names it,
+// and the chip's marker loads the latest version without selecting that PR.
+#[gpui_kit::test]
+async fn stack_bar_marks_the_prs_with_new_commits(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 3).await;
+    let index = |ui: &Ui, cx: &mut TestAppContext, number: u64| {
+        ui.session.read_with(cx, |s, _| s.stack.as_ref().unwrap().prs.iter().position(|p| p.number == number).unwrap())
+    };
+    let (below, open) = (index(&ui, cx, 2), index(&ui, cx, 3));
+    let marked = |ui: &Ui, cx: &mut TestAppContext| -> Vec<usize> {
+        (0..4).filter(|&i| ui.shown(cx, ("stack-chip-update", i)).is_some()).collect()
+    };
+    assert!(marked(&ui, cx).is_empty());
+
+    f.push_to(2, "stack/2", "docs/NOTES.md", "pushed to the PR below\n");
+    ui.refresh(cx).await;
+    ui.frame(cx);
+    assert_eq!(marked(&ui, cx), [below]);
+    let label = ui.session.read_with(cx, |s, _| s.stack_update().unwrap().label());
+    assert_eq!(label, "#2 · load latest");
+    assert!(ui.shown(cx, "update-banner").is_some());
+
+    let marker = ui.shown(cx, ("stack-chip-update", below)).unwrap();
+    ui.click(cx, marker.bounds().center());
+    ui.wait(cx, "load latest", |cx| ui.session.read(cx).newer.is_none()).await;
+    ui.frame(cx);
+    assert!(marked(&ui, cx).is_empty());
+    assert!(ui.shown(cx, "update-banner").is_none());
+    let range = ui.session.read_with(cx, |s, _| s.shown.as_ref().map(|v| (v.range.lo, v.range.hi)));
+    assert_eq!(range, Some((open, open)), "the marker loads, it doesn't select the PR below");
+    ui.close(cx).await;
+}

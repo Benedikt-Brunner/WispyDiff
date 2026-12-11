@@ -13,6 +13,7 @@ pub mod indent;
 pub mod layout;
 pub mod palette;
 pub mod stack_tree;
+pub mod stack_updates;
 pub mod time;
 
 #[cfg(test)]

@@ -161,7 +161,11 @@ impl Fixture {
         fs::write(p, text).unwrap();
     }
     pub fn push(&self, path: &str, text: &str) {
-        self.git(&["checkout", "--quiet", "solo"]);
+        self.push_to(5, "solo", path, text);
+    }
+    /// A commit on PR `number`'s head branch, which GitHub then reports as its head.
+    pub fn push_to(&self, number: u64, branch: &str, path: &str, text: &str) {
+        self.git(&["checkout", "--quiet", branch]);
         self.write(path, text);
         self.git(&["add", "-A"]);
         self.git(&[
@@ -174,7 +178,7 @@ impl Fixture {
             "-m",
             "address review",
         ]);
-        self.git(&["update-ref", "refs/pull/5/head", "solo"]);
+        self.git(&["update-ref", &format!("refs/pull/{number}/head"), branch]);
         self.git(&["checkout", "--quiet", "main"]);
     }
     pub fn log(&self) -> Vec<serde_json::Value> {
@@ -388,9 +392,14 @@ impl Ui {
         })
         .await;
     }
+    /// The visible element whose own id is `id`.
+    pub fn shown(&self, cx: &mut TestAppContext, id: impl Into<gpui_kit::ElementId>) -> Option<gpui_kit::test::ElementSnapshot> {
+        let id = id.into();
+        self.snapshots(cx).into_iter().find(|s| s.visible() && s.path().last() == Some(&id))
+    }
     pub async fn load_newer(&self, cx: &mut TestAppContext) {
-        // title-bar button; derives x from its fixed right-side layout
-        self.click(cx, point(px(1210.), px(18.)));
+        let button = self.shown(cx, "update-banner").expect("the title bar offers the latest version");
+        self.click(cx, button.bounds().center());
         self.wait(cx, "load latest", |cx| {
             self.session.read(cx).newer.is_none()
         })
