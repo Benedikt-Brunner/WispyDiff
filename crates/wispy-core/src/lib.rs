@@ -3,6 +3,7 @@
 pub mod anchors;
 pub mod assistant;
 pub mod attribution;
+pub mod blame;
 pub mod cache;
 pub mod diff;
 pub mod drafts;

@@ -29,6 +29,8 @@ struct State {
     branch: bool,
     /// PRs someone enabled auto-merge on outside the app (`GET /__auto-merge/N`).
     auto_merge: Vec<u64>,
+    /// Commit → the PR it closed when merged (`GET /__merged/<sha>/N`): a squash commit.
+    merged: HashMap<String, u64>,
 }
 
 impl State {
@@ -143,6 +145,13 @@ fn handle(mut stream: TcpStream, fixture: &Fixture, state: &Mutex<State>) {
             "/__branch" => state.branch = true,
             "/__offline" => state.offline = true,
             "/__online" => state.offline = false,
+            _ if target.starts_with("/__merged/") => {
+                if let Some((sha, number)) = target["/__merged/".len()..].split_once('/') {
+                    state.merged.insert(sha.to_string(), number.parse().unwrap_or(0));
+                }
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+                return;
+            }
             _ if target.starts_with("/__auto-merge/") => {
                 if let Ok(number) = target["/__auto-merge/".len()..].parse() {
                     state.auto_merge.push(number);
@@ -208,6 +217,9 @@ fn route(method: &str, target: &str, body: &Value, fixture: &Fixture, state: &mu
             .map(|pr| pull_json(pr, fixture, state))
             .collect();
         return ("200 OK", Value::Array(matching));
+    }
+    if let Some(sha) = path.strip_prefix(&format!("/repos/{}/{}/commits/", fixture.owner, fixture.repo)).and_then(|r| r.strip_suffix("/pulls")) {
+        return ("200 OK", commit_pulls(sha, fixture, state));
     }
     let Some(rest) = path.strip_prefix(&format!("{pulls}/")) else { return not_found };
     let mut segments = rest.split('/');
@@ -428,4 +440,27 @@ fn decode(value: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The PRs of a commit, as GitHub lists them: the one it closed (marked with `/__merged`), and
+/// the open PRs that brought it in (on their branch, not on their base's).
+fn commit_pulls(sha: &str, fixture: &Fixture, state: &State) -> Value {
+    let html = |number: u64| format!("https://github.com/{}/{}/pull/{number}", fixture.owner, fixture.repo);
+    let mut pulls = Vec::new();
+    if let Some(&number) = state.merged.get(sha) {
+        pulls.push(json!({ "number": number, "html_url": html(number), "state": "closed", "merged_at": "2026-09-01T10:00:00Z", "merge_commit_sha": sha }));
+    }
+    let contains = |r: &str| {
+        std::process::Command::new("git")
+            .current_dir(&fixture.origin)
+            .args(["merge-base", "--is-ancestor", sha, r])
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    for pr in &fixture.prs {
+        if contains(&pr.head_ref) && !contains(&pr.base_ref) {
+            pulls.push(json!({ "number": pr.number, "html_url": html(pr.number), "state": "open", "merged_at": null, "merge_commit_sha": null }));
+        }
+    }
+    Value::Array(pulls)
 }

@@ -137,6 +137,33 @@ const SEARCH_QUERY: &str = "query($q: String!) {
 const RESOLVE_MUTATION: &str =
     "mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id isResolved } } }";
 
+/// A PR a commit belongs to (see [`GitHubClient::commit_pulls`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitPull {
+    pub number: u64,
+    pub html_url: String,
+    pub merged: bool,
+    pub merge_commit_sha: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawCommitPull {
+    number: u64,
+    html_url: String,
+    merged_at: Option<String>,
+    merge_commit_sha: Option<String>,
+}
+
+/// Where a blamed commit opens on GitHub: the PR it was merged through — the one it closed
+/// (its merge or squash commit) first — or else the commit itself.
+pub fn commit_link(repo_web: &str, sha: &str, pulls: &[CommitPull]) -> String {
+    let closed = pulls.iter().find(|p| p.merged && p.merge_commit_sha.as_deref() == Some(sha));
+    match closed.or_else(|| pulls.iter().find(|p| p.merged)) {
+        Some(pr) => pr.html_url.clone(),
+        None => format!("{}/commit/{sha}", repo_web.trim_end_matches('/')),
+    }
+}
+
 pub struct GitHubClient {
     api_base: String,
     /// Where attachments go (`uploads.github.com`; the API server itself when overridden in tests).
@@ -303,6 +330,16 @@ impl GitHubClient {
             });
         }
         Ok(prs)
+    }
+
+    /// The PRs GitHub associates with commit `sha`: the one it was merged through (its merge or
+    /// squash commit, or one of its commits), or open PRs that contain it.
+    pub async fn commit_pulls(&self, owner: &str, repo: &str, sha: &str) -> Result<Vec<CommitPull>> {
+        let raw: Vec<RawCommitPull> = self.get(&format!("/repos/{owner}/{repo}/commits/{sha}/pulls"), &[]).await?;
+        Ok(raw
+            .into_iter()
+            .map(|p| CommitPull { number: p.number, html_url: p.html_url, merged: p.merged_at.is_some(), merge_commit_sha: p.merge_commit_sha })
+            .collect())
     }
 
     /// The repository's numeric id (attachments are uploaded against it).

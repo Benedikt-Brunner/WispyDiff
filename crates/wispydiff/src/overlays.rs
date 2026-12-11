@@ -276,6 +276,7 @@ fn shortcuts() -> Vec<(&'static str, Vec<(Vec<String>, String)>)> {
                 (vec![s("s")], s("Side by side for this file")),
                 (vec![s("S")], s("Side by side for all files")),
                 (vec![s("z")], s("Wrap long lines")),
+                (vec![s("B")], s("Blame: who last changed each line (click one to open its PR or commit)")),
                 (vec![s("Space"), s("e")], s("Collapse / expand the file")),
                 (vec![s("E")], s("Show / hide all unchanged lines between the hunks (unified)")),
                 (vec![s("m")], s("Show / fold mechanical changes (renames, reformatting)")),

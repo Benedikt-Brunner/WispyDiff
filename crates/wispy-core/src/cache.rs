@@ -116,6 +116,13 @@ impl Cache {
                  url TEXT NOT NULL,
                  PRIMARY KEY (id, repo)
              );
+             CREATE TABLE IF NOT EXISTS blames (
+                 repo TEXT NOT NULL,
+                 commit_sha TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 data TEXT NOT NULL,
+                 PRIMARY KEY (repo, commit_sha, path)
+             );
              CREATE TABLE IF NOT EXISTS diff_views (
                  key TEXT PRIMARY KEY,
                  data BLOB NOT NULL,
@@ -363,6 +370,24 @@ impl Cache {
 
     pub fn put_app_value(&self, key: &str, value: &serde_json::Value) -> Result<()> {
         self.conn().execute("INSERT OR REPLACE INTO app_state (key, data) VALUES (?1, ?2)", params![key, value.to_string()])?;
+        Ok(())
+    }
+
+    /// The blame of `path` at `commit`, if computed before (it never changes).
+    pub fn blame(&self, repo: &str, commit: &str, path: &str) -> Result<Option<crate::blame::Blame>> {
+        let data: Option<String> = self
+            .reader()?
+            .query_row("SELECT data FROM blames WHERE repo = ?1 AND commit_sha = ?2 AND path = ?3", params![repo, commit, path], |row| row.get(0))
+            .optional()?;
+        data.map(|d| serde_json::from_str(&d).map_err(Error::codec)).transpose()
+    }
+
+    pub fn put_blame(&self, repo: &str, commit: &str, path: &str, blame: &crate::blame::Blame) -> Result<()> {
+        let data = serde_json::to_string(blame).map_err(Error::codec)?;
+        self.conn().execute(
+            "INSERT OR REPLACE INTO blames (repo, commit_sha, path, data) VALUES (?1, ?2, ?3, ?4)",
+            params![repo, commit, path, data],
+        )?;
         Ok(())
     }
 

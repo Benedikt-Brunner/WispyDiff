@@ -7,6 +7,7 @@
 //! change.
 
 pub mod assistant;
+pub mod blame;
 pub mod code_panel;
 pub mod file_list;
 pub mod file_search;
@@ -75,6 +76,7 @@ gpui_kit::actions!(
         ToggleMode,
         ToggleAllModes,
         ToggleWrap,
+        ToggleBlame,
         ToggleThreads,
         ToggleListMode,
         OpenFilter,
@@ -108,6 +110,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("s", ToggleMode, ctx),
         KeyBinding::new("shift-s", ToggleAllModes, ctx),
         KeyBinding::new("z", ToggleWrap, ctx),
+        KeyBinding::new("shift-b", ToggleBlame, ctx),
         KeyBinding::new("h", ToggleThreads, ctx),
         KeyBinding::new("t", ToggleListMode, ctx),
         KeyBinding::new("f", OpenFilter, ctx),
@@ -379,6 +382,9 @@ pub struct DiffViewer {
     head_lines: HashMap<usize, HashMap<u32, Arc<Vec<Seg>>>>,
     split: HashMap<usize, Arc<Vec<SplitRow>>>,
     split_loading: HashSet<usize>,
+    /// Blame mode (`⇧B`), and each file's blame by (file, head side) as it loads.
+    pub blame_on: bool,
+    blames: HashMap<(usize, bool), blame::BlameState>,
     gap_requests: HashMap<usize, u64>,
 
     // ---- layout ----
@@ -495,6 +501,8 @@ impl DiffViewer {
             head_lines: HashMap::new(),
             split: HashMap::new(),
             split_loading: HashSet::new(),
+            blame_on: false,
+            blames: HashMap::new(),
             gap_requests: HashMap::new(),
             built: Built::default(),
             items_by_key: HashMap::new(),
@@ -602,6 +610,7 @@ impl DiffViewer {
             self.head_lines.clear();
             self.split.clear();
             self.split_loading.clear();
+            self.blames.clear();
             self.selection = None;
             self.text_selection = None;
             self.pending_mark = Some("view");
@@ -2720,6 +2729,7 @@ impl Render for DiffViewer {
                 }
             }))
             .on_action(cx.listener(Self::on_toggle_wrap))
+            .on_action(cx.listener(Self::on_toggle_blame))
             .on_action(cx.listener(Self::on_toggle_threads))
             .on_action(cx.listener(Self::on_toggle_mechanical))
             .on_action(cx.listener(Self::on_toggle_list_mode))
@@ -3028,8 +3038,9 @@ impl DiffViewer {
             let cw = self.char_width(window, cx);
             let width = self.list.viewport_bounds().size.width;
             let gutter = rows::gutter_width(self, cx);
-            let unified = width - (gutter * 2. + u_px(3. + 13. + 16., cx) + self.tag_room(cx));
-            let split = width * 0.5 - (gutter + u_px(1. + 3. + 16., cx));
+            let blame = self.blame_width(cx);
+            let unified = width - (blame + gutter * 2. + u_px(3. + 13. + 16., cx) + self.tag_room(cx));
+            let split = width * 0.5 - (blame + gutter + u_px(1. + 3. + 16., cx));
             let fit = |w: Pixels| ((w / cw).floor().max(20.)) as usize;
             if width > px(0.) { (fit(unified), fit(split)) } else { (0, 0) }
         } else {

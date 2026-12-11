@@ -713,6 +713,41 @@ impl PrService {
         Ok(GrepSummary { total, unsearched })
     }
 
+    /// Which commit last changed each line of `path` as it is at `commit` (a range's head or
+    /// base). The file's history is downloaded in one batch first; computed once, then cached.
+    pub fn blame(&self, snapshot: &StackSnapshot, commit: &str, path: &str) -> Result<crate::blame::Blame> {
+        let repo = snapshot.repo_slug();
+        if let Some(blame) = self.cache.blame(repo, commit, path)? {
+            return Ok(blame);
+        }
+        let git = self.git(snapshot)?;
+        // Offline, blame whatever is there: git fails if it needs a blob it can't download.
+        let _ = self.store.hydrate_history(&git, commit, path);
+        let blame = crate::blame::blame(&git, commit, path)?;
+        self.cache.put_blame(repo, commit, path, &blame)?;
+        Ok(blame)
+    }
+
+    /// Where blamed commit `sha` opens on GitHub: the PR it was merged through, else the commit
+    /// (also when GitHub can't be asked). A PR found is remembered: merged, it stays.
+    pub async fn commit_link(&self, snapshot: &StackSnapshot, sha: &str) -> String {
+        let repo = snapshot.repo_slug();
+        let key = format!("commit-link:{repo}:{sha}");
+        if let Ok(Some(url)) = self.cache.app_value(&key) {
+            if let Some(url) = url.as_str() {
+                return url.to_string();
+            }
+        }
+        let html = &snapshot.stack.prs[0].html_url;
+        let web = html.rsplit_once("/pull/").map_or_else(|| format!("https://github.com/{repo}"), |(web, _)| web.to_string());
+        let pulls = self.github.commit_pulls(owner_of(repo), name_of(repo), sha).await.unwrap_or_default();
+        let url = crate::github::commit_link(&web, sha, &pulls);
+        if pulls.iter().any(|p| p.merged) {
+            let _ = self.cache.put_app_value(&key, &serde_json::json!(url));
+        }
+        url
+    }
+
     /// The highlighted contents of `path` on the head of stack PR `index` (read-only file view).
     pub fn read_file(&self, snapshot: &StackSnapshot, index: usize, path: &str) -> Result<crate::highlight_cache::Lines> {
         let git = self.git(snapshot)?;

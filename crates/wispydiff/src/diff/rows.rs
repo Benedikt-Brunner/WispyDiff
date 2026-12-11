@@ -92,7 +92,10 @@ impl DiffViewer {
                         self.prefetch_split(file, cx);
                         match self.split_rows(file, cx) {
                             Some(rows) => match rows.get(offset as usize - 1) {
-                                Some(split) => self.render_split_row(file, offset, row, split, window, cx),
+                                Some(split) => {
+                                    let above = (offset as usize).checked_sub(2).and_then(|i| rows.get(i));
+                                    self.render_split_row(file, offset, row, split, above, window, cx)
+                                }
                                 None => div().h(u(ROW)).into_any_element(),
                             },
                             None => {
@@ -318,7 +321,7 @@ impl DiffViewer {
                     .text_color(fg)
                     .when_some(p.hunk_top_border.filter(|_| row.k == row_kind::HUNK), |d, c| d.border_t_1().border_color(c))
                     .when(row.k == row_kind::NOTICE, |d| d.italic().font_family(crate::ui::sans_family(cx)))
-                    .child(div().flex_none().w(gutter * 2. + u_px(16., cx)))
+                    .child(div().flex_none().w(self.blame_width(cx) + gutter * 2. + u_px(16., cx)))
                     .child(div().pl(u(8.)).whitespace_nowrap().overflow_hidden().child(text))
                     .into_any_element()
             }
@@ -389,6 +392,18 @@ impl DiffViewer {
             .on_mouse_up(MouseButton::Left, gutter_up(weak.clone(), file, Mode::Unified, offset, true))
             .on_mouse_move(gutter_move(weak.clone(), file, Mode::Unified, offset, true));
         let code = self.code_cell(file, Mode::Unified, SelSide::Unified, offset, &row.s, &row.w, word_bg, self.wrap_columns.0, window, cx);
+        let blame = self.blame_on.then(|| {
+            // The head version's line; a deleted line's in the base version.
+            let side_line = |k: u8, o: Option<u32>, n: Option<u32>| if k == row_kind::DELETED { (false, o) } else { (true, n) };
+            let (new_side, line) = side_line(row.k, row.o, row.n);
+            let previous = offset.checked_sub(1).and_then(|above| match self.unified_at(file, above) {
+                UnifiedRow::Row(r) if matches!(r.k, row_kind::CONTEXT | row_kind::ADDED | row_kind::DELETED) => Some(side_line(r.k, r.o, r.n)),
+                UnifiedRow::Line { n, .. } => Some((true, Some(n))),
+                _ => None,
+            });
+            let previous = previous.filter(|(side, _)| *side == new_side).and_then(|(_, l)| l);
+            self.blame_cell(file, new_side, line, previous, row_index, cx)
+        });
         let tag_el = tag.then(|| {
             let a = row.a.unwrap_or(0);
             div()
@@ -419,20 +434,27 @@ impl DiffViewer {
                     this.hovered = this.target_at(file, Mode::Unified, offset, true, cx);
                 }
             }))
+            .children(blame)
             .child(gutter_el)
             .child(code)
             .children(tag_el)
             .into_any_element()
     }
 
-    fn render_split_row(&mut self, file: usize, offset: u32, row_index: u32, row: &SplitRow, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    #[allow(clippy::too_many_arguments)]
+    fn render_split_row(&mut self, file: usize, offset: u32, row_index: u32, row: &SplitRow, above: Option<&SplitRow>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx).clone();
         let gutter = gutter_width(self, cx);
         let selected = self.row_selected(file, Mode::Split, offset);
         let path = self.view.summary.files[file].path.clone();
         let marker = self.assistant_marker(&path, row.n, cx);
-        let left = self.split_half(file, offset, row_index, false, row.o, row.ok, &row.os, &row.ow, row.oa, gutter, None, selected, &p, window, cx);
-        let right = self.split_half(file, offset, row_index, true, row.n, row.nk, &row.ns, &row.nw, row.na, gutter, marker, selected, &p, window, cx);
+        let blame = self.blame_on.then(|| {
+            let (old, new) = (above.and_then(|a| a.o), above.and_then(|a| a.n));
+            (self.blame_cell(file, false, row.o, old, row_index, cx), self.blame_cell(file, true, row.n, new, row_index, cx))
+        });
+        let (old_blame, new_blame) = blame.unzip();
+        let left = self.split_half(file, offset, row_index, false, row.o, row.ok, &row.os, &row.ow, row.oa, gutter, None, old_blame, selected, &p, window, cx);
+        let right = self.split_half(file, offset, row_index, true, row.n, row.nk, &row.ns, &row.nw, row.na, gutter, marker, new_blame, selected, &p, window, cx);
         div()
             .id(("split", row_index as usize))
             .min_h(u(ROW))
@@ -462,6 +484,7 @@ impl DiffViewer {
         pr: Option<u8>,
         gutter: Pixels,
         marker: Option<String>,
+        blame: Option<AnyElement>,
         selected: bool,
         p: &Palette,
         window: &mut Window,
@@ -522,6 +545,7 @@ impl DiffViewer {
             .when_some(bg, |d, c| d.bg(c))
             .when(filler, |d| d.bg(pattern_slash(p.border.opacity(0.6), 1., 6.)))
             .when(!new_side, |d| d.border_r_1().border_color(p.border))
+            .children(blame)
             .child(gutter_el)
             .when(!filler, |d| d.child(self.code_cell(file, Mode::Split, side, offset, segs, words, word_bg, self.wrap_columns.1, window, cx)))
             .into_any_element()
@@ -545,7 +569,7 @@ impl DiffViewer {
             .hover(|d| d.bg(blend(p.hunk_bg, p.accent, 0.12)))
             .tooltip(tooltip(format!("Mechanical change: {} — click to show it (m shows all)", info.reason)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.unfold(file, fold, cx)))
-            .child(div().flex_none().w(gutter * 2. + u_px(16., cx)).flex().justify_center().child("⋯"))
+            .child(div().flex_none().w(self.blame_width(cx) + gutter * 2. + u_px(16., cx)).flex().justify_center().child("⋯"))
             .child(div().pl(u(8.)).whitespace_nowrap().overflow_hidden().italic().font_family(crate::ui::sans_family(cx)).child(label))
             .into_any_element()
     }
@@ -610,7 +634,7 @@ impl DiffViewer {
                 let how = if event.click_count() >= 2 || few { GapExpand::All } else { GapExpand::Row };
                 this.expand_gap(file, gap_index, how, cx);
             }))
-            .child(div().flex_none().w(gutter * 2. + u_px(16., cx)).flex().justify_center().children(arrows))
+            .child(div().flex_none().w(self.blame_width(cx) + gutter * 2. + u_px(16., cx)).flex().justify_center().children(arrows))
             .child(div().pl(u(8.)).whitespace_nowrap().overflow_hidden().child(if text.is_empty() { lines(hidden) } else { text }))
             .into_any_element()
     }
