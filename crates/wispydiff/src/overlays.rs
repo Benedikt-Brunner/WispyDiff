@@ -231,6 +231,8 @@ fn shortcuts() -> Vec<(&'static str, Vec<(Vec<String>, String)>)> {
                 (vec![s("j"), s("k")], s("Move down / up")),
                 (vec![s("↵")], s("Open (a collapsed stack: expand)")),
                 (vec![s("Space"), s("e")], s("Collapse / expand the stack")),
+                (vec![s("1"), s("2"), s("3"), s("4")], s("Open / Reviewed / New changes / Waiting (or Tab, ⇧Tab)")),
+                (vec![s("w")], s("Mark the stack waiting, until a PR by others in it changes (again: back)")),
                 (vec![s("r")], s("Refresh")),
                 (vec![s("i")], s("The PR's description, with its stack's (or right-click it)")),
                 (vec![s("f")], s("Find PRs by number, title or branch (Esc: show all)")),

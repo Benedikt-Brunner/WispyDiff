@@ -8,6 +8,7 @@ pub mod glob;
 pub mod history;
 pub mod images;
 pub mod inbox_search;
+pub mod inbox_tabs;
 pub mod indent;
 pub mod layout;
 pub mod palette;

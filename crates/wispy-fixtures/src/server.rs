@@ -152,6 +152,15 @@ fn handle(mut stream: TcpStream, fixture: &Fixture, state: &Mutex<State>) {
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
                 return;
             }
+            // `/__reviewed/<number>/<oid>`: the user's latest review is on that commit (`head`:
+            // the PR's current head), submitted from another client.
+            _ if target.starts_with("/__reviewed/") => {
+                if let Some((number, oid)) = target["/__reviewed/".len()..].split_once('/') {
+                    let number: u64 = number.parse().unwrap_or(0);
+                    let oid = if oid == "head" { run_git(&fixture.origin, &["rev-parse", &format!("refs/pull/{number}/head")]) } else { oid.to_string() };
+                    state.latest_review.insert(number, json!({ "state": "APPROVED", "submittedAt": "2026-09-29T10:00:00Z", "commit": { "oid": oid } }));
+                }
+            }
             _ if target.starts_with("/__auto-merge/") => {
                 if let Ok(number) = target["/__auto-merge/".len()..].parse() {
                     state.auto_merge.push(number);
@@ -358,7 +367,13 @@ fn graphql(body: &Value, fixture: &Fixture, state: &mut State) -> (&'static str,
         let q = variables["q"].as_str().unwrap_or_default();
         let found: Vec<u64>;
         let numbers: &[u64] = if q.contains("review-requested:@me") {
-            if state.branch { &[2, 3, 4, 5, 6] } else { &[2, 3, 4, 5] }
+            // As on GitHub, a review settles the request.
+            let requested: &[u64] = if state.branch { &[2, 3, 4, 5, 6] } else { &[2, 3, 4, 5] };
+            found = requested.iter().copied().filter(|n| !state.latest_review.contains_key(n)).collect();
+            &found
+        } else if q.contains("reviewed-by:@me") {
+            found = state.latest_review.keys().copied().filter(|&n| n != 1).collect();
+            &found
         } else if q.contains("author:@me") {
             &[1]
         } else {
