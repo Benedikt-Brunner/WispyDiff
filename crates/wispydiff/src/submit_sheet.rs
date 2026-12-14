@@ -320,6 +320,18 @@ impl SubmitSheet {
         self.has_review_work(number, cx) || self.wants_ready(number) || self.wants_merge(number, cx)
     }
 
+    /// The submit button's label: "Submit" when one PR (or none) would go out, "Submit N" for some
+    /// of the listed PRs, "Submit all" only when every listed PR has something to send.
+    pub fn submit_label(&self, cx: &App) -> String {
+        let listed = self.listed();
+        let sending = listed.iter().filter(|&&n| self.has_work(n, cx) && !self.blocked(n)).count();
+        match sending {
+            0 | 1 => "Submit".into(),
+            n if n == listed.len() => "Submit all".into(),
+            n => format!("Submit {n}"),
+        }
+    }
+
     /// Turns marking draft PR `number` ready for review on or off (nothing for a PR that isn't one).
     fn toggle_ready(&mut self, number: u64, cx: &mut Context<Self>) {
         if !self.is_draft(number) {
@@ -957,6 +969,7 @@ impl Render for SubmitSheet {
         let p = palette(cx).clone();
         let guides = self.plan.as_ref().map_or_else(Vec::new, |pl| guides(pl.prs.len(), |i| pl.prs[i].parent));
         let prs: Vec<AnyElement> = guides.into_iter().enumerate().map(|(i, guide)| self.render_pr(i, guide, cx)).collect();
+        let submit_label = self.submit_label(cx);
         let _ = &self.session;
         floating(820., cx)
             .max_h(gpui_kit::relative(0.76))
@@ -1068,7 +1081,7 @@ impl Render for SubmitSheet {
                             key_label("⇧M"),
                             key_label("↵")
                         )))
-                        .child(button("Submit all", true, cx).id("submit-all").flex_none().when(self.submitting, |d| d.opacity(0.6).cursor_default()).tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(format!("Submit all ({})", key_label("↵"))).build(window, cx)).on_click(cx.listener(|this, _, window, cx| this.submit_all(window, cx)))),
+                        .child(button(submit_label.clone(), true, cx).id("submit-all").flex_none().when(self.submitting, |d| d.opacity(0.6).cursor_default()).tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(format!("{submit_label} ({})", key_label("↵"))).build(window, cx)).on_click(cx.listener(|this, _, window, cx| this.submit_all(window, cx)))),
                 )
             })
     }
