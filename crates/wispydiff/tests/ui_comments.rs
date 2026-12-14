@@ -1214,6 +1214,38 @@ async fn verdict_shortcuts_set_approval_and_own_pr_remains_comment(cx: &mut Test
     ui.close(cx).await;
 }
 
+fn submit_label(ui: &Ui, cx: &mut TestAppContext) -> String {
+    ui.app.read_with(cx, |a, cx| a.sheet.as_ref().unwrap().read(cx).submit_label(cx))
+}
+
+#[gpui_kit::test]
+async fn submit_button_counts_the_prs_that_go_out(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let backend = Backend::with_github(
+        fixture.data.path().into(),
+        fixture.api(),
+        "fixture-token".into(),
+    );
+    let ui = Ui::new(backend.clone(), cx);
+    let diff = ui.open(cx, 2).await;
+    draft(&ui, &diff, "Only this PR", cx).await;
+    ui.sheet(cx).await;
+    let listed = ui.app.read_with(cx, |a, cx| a.sheet.as_ref().unwrap().read(cx).listed().len());
+    assert!(listed >= 3, "needs a stack of three or more, got {listed}");
+    // Only #2 has a draft: one review goes out.
+    assert_eq!(submit_label(&ui, cx), "Submit");
+    // Each other PR given a summary joins in, until every PR has something to send.
+    for sending in 2..=listed {
+        ui.press(cx, "tab");
+        ui.input(cx, "Looks fine");
+        let expected = if sending == listed { "Submit all".to_string() } else { format!("Submit {sending}") };
+        assert_eq!(submit_label(&ui, cx), expected);
+    }
+    drop(diff);
+    drop(backend);
+    ui.close(cx).await;
+}
+
 async fn wait_fields(ui: &Ui, cx: &mut TestAppContext, count: usize) {
     let deadline = std::time::Instant::now() + TIMEOUT;
     cx.wait_for(ui.window, TIMEOUT, |w, _| {
