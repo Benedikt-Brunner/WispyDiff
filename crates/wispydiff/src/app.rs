@@ -690,9 +690,11 @@ impl WispyApp {
             .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(format!("Inbox ({})", crate::ui::key_label("I"))).build(window, cx))
             .on_click(cx.listener(|this, _, window, cx| this.go_inbox(&GoInbox, window, cx)))
             .child(logo_mark(18., p.fg_muted));
-        // Clipped: gpui-kit's title bar row never shrinks below its content's minimum width, and
-        // an overflow-hidden item counts as none (its basis), so the title gives way, not the buttons.
-        let mut header = div().flex().items_center().gap(u(10.)).flex_1().min_w(px(0.)).overflow_hidden().h_full().child(home_button);
+        // gpui-kit's title bar row never shrinks below its content's minimum width. A clipped item
+        // with a fixed zero basis adds nothing to that (`flex_1`'s 0% basis can't resolve while it
+        // is measured, so it would count the whole title): the title gives way, not the buttons.
+        let mut header =
+            div().flex().items_center().gap(u(10.)).flex_1().flex_basis(px(0.)).min_w(px(0.)).overflow_hidden().h_full().child(home_button);
         if showing {
             header = header.child(self.render_range_header(cx));
         } else {
