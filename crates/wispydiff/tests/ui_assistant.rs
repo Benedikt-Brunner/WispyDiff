@@ -488,7 +488,7 @@ async fn new_conversation_starts_at_top_after_long_answer(cx: &mut TestAppContex
     );
     assert!(answer.bounds().bottom() < input.bounds().top());
     assert_eq!(panel(&ui, cx).read_with(cx, |p, _| p.threads.len()), 2);
-    ui.click(cx, point(px(1370.), top + px(18.)));
+    click_element(&ui, cx, "assistant-delete");
     ui.wait(cx, "active conversation deleted", |cx| {
         panel(&ui, cx).read(cx).active.is_none() && panel(&ui, cx).read(cx).threads.len() == 1
     })
