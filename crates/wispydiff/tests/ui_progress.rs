@@ -273,3 +273,26 @@ async fn stack_bar_marks_the_prs_with_new_commits(cx: &mut TestAppContext) {
     assert_eq!(range, Some((open, open)), "the marker loads, it doesn't select the PR below");
     ui.close(cx).await;
 }
+
+// A title longer than the window: it is cut off, never the review button.
+#[gpui_kit::test]
+async fn header_title_gives_way_to_the_review_button(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 5).await;
+    ui.mark(cx).await;
+    ui.toggle_since(cx, true).await;
+    let title = "Add back the component stock reserved for bundle orders in the product set's stock ".repeat(3);
+    ui.session.update(cx, |s, _| {
+        let stack = s.stack.as_mut().unwrap();
+        let focus = stack.focus;
+        stack.prs[focus].title = title;
+    });
+    ui.frame(cx);
+    let width = px(1440.);
+    let button = ui.shown(cx, "review-button").expect("the review button stays in the title bar").bounds();
+    assert!(button.right() <= width, "the review button is pushed out: {button:?} in a {width:?} window");
+    let title = ui.shown(cx, "range-title").expect("the title is shown").bounds();
+    assert!(title.right() <= button.left(), "{title:?} overlaps {button:?}");
+    ui.close(cx).await;
+}
