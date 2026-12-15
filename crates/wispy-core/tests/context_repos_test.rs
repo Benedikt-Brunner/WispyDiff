@@ -18,7 +18,7 @@ fn entry(name: &str, origin: &OriginRepo, git_ref: Option<&str>, paths: &[&str])
 
 fn platform() -> OriginRepo {
     let origin = OriginRepo::init();
-    origin.write("src/Core/Kernel.php", "<?php\nclass Kernel {}\n");
+    origin.write("src/core/Kernel.php", "<?php\nclass Kernel {}\n");
     origin.write("src/Storefront/Theme.php", "<?php\nclass Theme {}\n");
     origin.write("README.md", "# Platform\n");
     origin.commit("one");
@@ -48,7 +48,7 @@ fn checks_out_a_branch_once_for_everyone_who_names_it() {
     let (commit, path) = ready(&repos, &main);
     assert_eq!(commit, origin.git(&["rev-parse", "HEAD"]));
     assert!(path.starts_with(data.path().join("context/trees")));
-    assert_eq!(std::fs::read_to_string(path.join("src/Core/Kernel.php")).unwrap(), "<?php\nclass Kernel {}\n");
+    assert_eq!(std::fs::read_to_string(path.join("src/core/Kernel.php")).unwrap(), "<?php\nclass Kernel {}\n");
     assert!(path.join("README.md").exists() && !path.join(".git").exists(), "a plain read-only tree");
 
     // Another project naming the same repository and ref (under another name) shares it.
@@ -63,10 +63,10 @@ fn checks_out_only_the_paths_asked_for() {
     let origin = platform();
     let data = tempfile::tempdir().unwrap();
     let repos = repos(&data);
-    let core = entry("core", &origin, Some("main"), &["src/Core"]);
+    let core = entry("core", &origin, Some("main"), &["src/core"]);
     repos.ensure(&core, Duration::ZERO).unwrap();
     let (_, path) = ready(&repos, &core);
-    assert!(path.join("src/Core/Kernel.php").exists());
+    assert!(path.join("src/core/Kernel.php").exists());
     assert!(!path.join("src/Storefront").exists() && !path.join("README.md").exists());
 
     let missing = entry("missing", &origin, Some("main"), &["src/Nope"]);
@@ -79,7 +79,7 @@ fn checks_out_tags_commits_and_the_default_branch() {
     let origin = platform();
     let first = origin.git(&["rev-parse", "HEAD"]);
     origin.git(&["tag", "-a", "v1.0", "-m", "one"]);
-    origin.write("src/Core/Kernel.php", "<?php\nclass Kernel { /* two */ }\n");
+    origin.write("src/core/Kernel.php", "<?php\nclass Kernel { /* two */ }\n");
     let second = origin.commit("two");
     let data = tempfile::tempdir().unwrap();
     let repos = repos(&data);
@@ -94,7 +94,7 @@ fn checks_out_tags_commits_and_the_default_branch() {
     repos.ensure(&default, Duration::ZERO).unwrap();
     let (commit, path) = ready(&repos, &default);
     assert_eq!(commit, second);
-    assert!(std::fs::read_to_string(path.join("src/Core/Kernel.php")).unwrap().contains("two"));
+    assert!(std::fs::read_to_string(path.join("src/core/Kernel.php")).unwrap().contains("two"));
 
     // A tag or commit never moves: it isn't checked again.
     origin.git(&["tag", "-f", "-a", "v1.0", "-m", "moved"]);
@@ -112,7 +112,7 @@ fn moves_on_with_the_branch_but_keeps_checkouts_in_use() {
     let (old_commit, old) = ready(&repos, &main);
     let lease = repos.lease(&old);
 
-    origin.write("src/Core/Kernel.php", "<?php\nclass Kernel { /* new */ }\n");
+    origin.write("src/core/Kernel.php", "<?php\nclass Kernel { /* new */ }\n");
     let new_commit = origin.commit("two");
     // Checked within the hour: left as it is.
     repos.ensure(&main, Duration::from_secs(3600)).unwrap();
@@ -121,7 +121,7 @@ fn moves_on_with_the_branch_but_keeps_checkouts_in_use() {
     repos.ensure(&main, Duration::ZERO).unwrap();
     let (commit, path) = ready(&repos, &main);
     assert_eq!(commit, new_commit);
-    assert!(path.join("src/Core/Kernel.php").exists() && old.join("src/Core/Kernel.php").exists());
+    assert!(path.join("src/core/Kernel.php").exists() && old.join("src/core/Kernel.php").exists());
 
     drop(lease);
     repos.ensure(&main, Duration::ZERO).unwrap();
@@ -174,7 +174,7 @@ fn deletes_the_checkouts_no_config_names_any_more() {
     let (one, two) = (platform(), platform());
     let data = tempfile::tempdir().unwrap();
     let repos = repos(&data);
-    let (kept, dropped, leased) = (entry("one", &one, Some("main"), &[]), entry("two", &two, Some("main"), &[]), entry("core", &one, Some("main"), &["src/Core"]));
+    let (kept, dropped, leased) = (entry("one", &one, Some("main"), &[]), entry("two", &two, Some("main"), &[]), entry("core", &one, Some("main"), &["src/core"]));
     for e in [&kept, &dropped, &leased] {
         repos.ensure(e, Duration::ZERO).unwrap();
     }

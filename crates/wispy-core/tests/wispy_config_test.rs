@@ -11,11 +11,11 @@ fn reads_version_one_contexts() {
         version = 1
 
         [[context]]
-        name = "shopware-6.7"
-        repo = "shopware/shopware"
-        ref = "6.7.x"
-        description = "The platform"
-        paths = ["src/Core/", "./src/Administration"]
+        name = "framework-2.x"
+        repo = "acme/framework"
+        ref = "2.x"
+        description = "The framework"
+        paths = ["src/core/", "./src/admin"]
 
         [[context]]
         name = "lib"
@@ -32,11 +32,11 @@ fn reads_version_one_contexts() {
         config.contexts,
         [
             ContextEntry {
-                name: "shopware-6.7".into(),
-                source: github("shopware", "shopware"),
-                git_ref: Some("6.7.x".into()),
-                description: Some("The platform".into()),
-                paths: vec!["src/Core".into(), "src/Administration".into()],
+                name: "framework-2.x".into(),
+                source: github("acme", "framework"),
+                git_ref: Some("2.x".into()),
+                description: Some("The framework".into()),
+                paths: vec!["src/core".into(), "src/admin".into()],
             },
             ContextEntry { name: "lib".into(), source: Source::Url("https://gitlab.com/acme/lib.git".into()), git_ref: None, description: None, paths: vec![] },
             ContextEntry {
@@ -48,7 +48,7 @@ fn reads_version_one_contexts() {
             },
         ]
     );
-    assert_eq!(config.contexts[0].label(), "shopware/shopware @ 6.7.x");
+    assert_eq!(config.contexts[0].label(), "acme/framework @ 2.x");
     assert_eq!(config.contexts[1].label(), "https://gitlab.com/acme/lib.git");
 }
 

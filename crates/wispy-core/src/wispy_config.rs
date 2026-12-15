@@ -6,11 +6,11 @@
 //! version = 1
 //!
 //! [[context]]
-//! name = "shopware-6.7"
-//! repo = "shopware/shopware"      # GitHub (may be private), or url = "https://…" (public)
-//! ref = "6.7.x"                   # branch, tag or full commit SHA; default: the default branch
-//! description = "The Shopware platform the plugins run on"
-//! paths = ["src/Core"]            # only these folders (default: the whole repo)
+//! name = "framework-2.x"
+//! repo = "acme/framework"         # GitHub (may be private), or url = "https://…" (public)
+//! ref = "2.x"                     # branch, tag or full commit SHA; default: the default branch
+//! description = "The framework the plugins run on"
+//! paths = ["src/core"]            # only these folders (default: the whole repo)
 //! ```
 //!
 //! It's read at the head of the PRs in view. Problems never block anything: broken entries are
@@ -36,7 +36,7 @@ pub enum Source {
 }
 
 impl Source {
-    /// "shopware/shopware", or the URL.
+    /// "acme/framework", or the URL.
     pub fn label(&self) -> String {
         match self {
             Source::GitHub { owner, repo } => format!("{owner}/{repo}"),
@@ -60,7 +60,7 @@ pub struct ContextEntry {
 }
 
 impl ContextEntry {
-    /// "shopware/shopware @ 6.7.x" (the default branch: no `@`).
+    /// "acme/framework @ 2.x" (the default branch: no `@`).
     pub fn label(&self) -> String {
         match &self.git_ref {
             Some(r) => format!("{} @ {r}", self.source.label()),

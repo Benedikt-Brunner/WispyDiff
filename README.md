@@ -64,16 +64,16 @@ the review, for everyone who reviews it with WispyDiff:
 version = 1
 
 [[context]]
-name = "shopware-6.7"
-repo = "shopware/shopware"   # GitHub (private works too), or url = "https://…" for a public repo elsewhere
-ref = "6.7.x"                # branch, tag or commit; leave out for the default branch
-description = "The Shopware platform the plugins run on"
-paths = ["src/Core"]         # optional: only check out these folders
+name = "framework-2.x"
+repo = "acme/framework"      # GitHub (private works too), or url = "https://…" for a public repo elsewhere
+ref = "2.x"                  # branch, tag or commit; leave out for the default branch
+description = "The framework the plugins run on"
+paths = ["src/core"]         # optional: only check out these folders
 
 [[context]]
-name = "shopware-6.6"
-repo = "shopware/shopware"
-ref = "6.6.x"
+name = "framework-1.x"
+repo = "acme/framework"
+ref = "1.x"
 ```
 
 Each one is downloaded once (depth 1, only the files it checks out) and shared by every PR that

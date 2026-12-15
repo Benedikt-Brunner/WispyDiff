@@ -35,7 +35,7 @@ fn the_assistant_reads_the_other_repositories_and_can_wait_for_them() {
 
     // The framework, on "GitHub".
     let platform = OriginRepo::init();
-    platform.write("src/Core/Kernel.php", "<?php\nclass Kernel {}\n");
+    platform.write("src/core/Kernel.php", "<?php\nclass Kernel {}\n");
     let platform_head = platform.commit("platform");
     // Not there yet when the question is asked.
     let github = tempfile::tempdir().unwrap();
@@ -89,7 +89,7 @@ fn the_assistant_reads_the_other_repositories_and_can_wait_for_them() {
     assert!(answer.contains("wait_for_context: `platform` (acme/platform @ main at commit"), "{answer}");
     assert!(answer.contains("wait_for_context: error: there's no repository `nope` (there are: platform, gone)"), "{answer}");
     let path = answer.split("is checked out read-only in `").nth(1).unwrap().split('`').next().unwrap();
-    assert_eq!(std::fs::read_to_string(PathBuf::from(path).join("src/Core/Kernel.php")).unwrap(), "<?php\nclass Kernel {}\n");
+    assert_eq!(std::fs::read_to_string(PathBuf::from(path).join("src/core/Kernel.php")).unwrap(), "<?php\nclass Kernel {}\n");
     assert_eq!(waits, [("platform".to_string(), true), ("platform".to_string(), false)]);
     assert_eq!(thread.contexts[0], SeenContext { name: "platform".into(), commit: Some(platform_head.clone()) });
 
