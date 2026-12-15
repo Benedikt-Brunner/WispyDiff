@@ -17,7 +17,11 @@ impl assistant::AssistantPanel {
     pub fn testing_waiting(&self) -> Option<&str> {
         self.pending.as_ref().and_then(|p| p.waiting.as_deref())
     }
-    /// The other repositories (`.wispy.toml`) the panel shows for the head in view.
+    /// The other repositories the assistant asks to read, waiting for the reviewer's answer.
+    pub fn testing_repo_requests(&self) -> Vec<wispy_core::assistant::RepoRequest> {
+        self.pending.as_ref().map(|p| p.requests.clone()).unwrap_or_default()
+    }
+    /// The other repositories the panel shows the assistant may read.
     pub fn testing_context(&self) -> Option<&wispy_core::service::ContextOverview> {
         self.context.as_ref()
     }

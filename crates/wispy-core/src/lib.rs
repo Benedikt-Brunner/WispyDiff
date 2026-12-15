@@ -5,6 +5,7 @@ pub mod assistant;
 pub mod attribution;
 pub mod blame;
 pub mod cache;
+pub mod context_entry;
 pub mod context_repos;
 pub mod diff;
 pub mod drafts;
@@ -35,7 +36,6 @@ pub mod stack;
 pub mod symbols;
 pub mod token;
 pub mod words;
-pub mod wispy_config;
 pub mod wrap;
 
 pub use error::{Error, Result};

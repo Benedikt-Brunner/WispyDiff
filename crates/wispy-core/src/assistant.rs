@@ -180,6 +180,20 @@ pub enum AssistantEvent {
     Comment { outcome: CommentOutcome },
     /// The assistant waits for another repository's checkout (`waiting`), or stopped waiting.
     Context { name: String, waiting: bool },
+    /// The assistant asks to read another repository (`open`), until the reviewer answers or it
+    /// stops waiting for an answer (`open: false`).
+    RepoRequest { request: RepoRequest, open: bool },
+}
+
+/// Another repository the assistant asks the reviewer's permission to read (`request_repository`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoRequest {
+    /// What the reviewer's answer names ([`crate::service::PrService::answer_repo_request`]).
+    pub id: String,
+    pub entry: crate::context_entry::ContextEntry,
+    /// Why it needs it, in its words.
+    pub reason: String,
 }
 
 /// Events in one line of the CLI's JSON output.
@@ -258,7 +272,7 @@ pub fn run(ask: &Ask, cwd: &Path, mut on_event: impl FnMut(&AssistantEvent)) -> 
                 AssistantEvent::Delta { text } => answer.push_str(text),
                 AssistantEvent::Text { text } => answer = text.clone(),
                 AssistantEvent::Error { message } => failed = Some(message.clone()),
-                AssistantEvent::Session { .. } | AssistantEvent::Comment { .. } | AssistantEvent::Context { .. } => {}
+                AssistantEvent::Session { .. } | AssistantEvent::Comment { .. } | AssistantEvent::Context { .. } | AssistantEvent::RepoRequest { .. } => {}
             }
             on_event(&event);
         }
@@ -370,7 +384,7 @@ pub struct Context {
     /// Paths hidden by the reviewer's file filter (left out of `files`).
     #[serde(default)]
     pub hidden: Vec<String>,
-    /// Other repositories `.wispy.toml` names, and how far their checkouts are.
+    /// Other repositories the reviewer let it read, and how far their checkouts are.
     #[serde(default)]
     pub contexts: Vec<crate::context_repos::ContextStatus>,
 }
@@ -501,7 +515,10 @@ pub fn first_prompt(context: &Context, lines: &[Selection], question: &str) -> S
          is decided, look at the other PRs. Don't hand the reviewer \"points worth checking\", \"worth confirming \
          in X\" or \"assuming Y behaves like…\"; say what you found and where, and whether it's a real problem. \
          Leave something open only when the checkout and the stack can't answer it (production data, runtime \
-         behaviour, the author's intent), and say why.\n\n",
+         behaviour, the author's intent), and say why. When the answer depends on code from another repository \
+         that you don't have (a framework or library this code calls into), ask for it with `request_repository` \
+         (its GitHub `owner/name`, the branch, tag or commit this code uses, the folders you need, and why) rather \
+         than guessing: the reviewer is asked to allow it, and you get a read-only checkout.\n\n",
     );
     prompt.push_str(&people(context));
     prompt.push_str(&format!("In view: {}\n", context.range_label));
@@ -551,11 +568,11 @@ pub fn first_prompt(context: &Context, lines: &[Selection], question: &str) -> S
     prompt
 }
 
-/// The other repositories (`.wispy.toml`) as the prompt lists them: where each is checked out, or
+/// The other repositories the reviewer let the assistant read, as the prompt lists them: where each is checked out, or
 /// how to wait for it.
 pub fn context_block(contexts: &[crate::context_repos::ContextStatus]) -> String {
     let mut text = String::from(
-        "Other repositories this one builds on are checked out read-only for you. They aren't part of the review: read \
+        "Other repositories the reviewer let you read are checked out read-only for you. They aren't part of the review: read \
          them when a question depends on how their code behaves (what a framework method this code calls does, how a \
          base class or event works), instead of guessing, and leave them alone otherwise. Cite their files by absolute path.\n",
     );
@@ -568,17 +585,13 @@ pub fn context_block(contexts: &[crate::context_repos::ContextStatus]) -> String
 fn context_line(status: &crate::context_repos::ContextStatus) -> String {
     use crate::context_repos::ContextState;
     let entry = &status.entry;
-    let what = match &entry.description {
-        Some(description) => format!(" {description}"),
-        None => String::new(),
-    };
     let paths = match entry.paths.is_empty() {
         true => String::new(),
         false => format!(" (only {})", entry.paths.join(", ")),
     };
     match &status.state {
         ContextState::Ready { commit, path } => format!(
-            "- `{}`: {} at commit {}{paths}, in `{}`.{what}\n",
+            "- `{}`: {} at commit {}{paths}, in `{}`.\n",
             entry.name,
             entry.label(),
             &commit[..commit.len().min(12)],
@@ -586,12 +599,12 @@ fn context_line(status: &crate::context_repos::ContextStatus) -> String {
         ),
         ContextState::Fetching | ContextState::Missing => format!(
             "- `{}`: {}{paths}, still being downloaded. If you need it, call `wait_for_context` with name `{}` first: it \
-             returns its path once it's there.{what}\n",
+             returns its path once it's there.\n",
             entry.name,
             entry.label(),
             entry.name
         ),
-        ContextState::Failed { error } => format!("- `{}`: {}, unavailable ({error}).{what}\n", entry.name, entry.label()),
+        ContextState::Failed { error } => format!("- `{}`: {}, unavailable ({error}).\n", entry.name, entry.label()),
     }
 }
 
@@ -610,7 +623,7 @@ pub fn seen_contexts(contexts: &[crate::context_repos::ContextStatus]) -> Vec<Se
 }
 
 /// A note for a follow-up when the other repositories changed since the assistant was last told
-/// of them (a checkout moved on, a download finished, the PRs' `.wispy.toml` changed).
+/// of them (a checkout moved on, a download finished, the reviewer allowed or forgot one).
 pub fn context_changes(seen: &[SeenContext], contexts: &[crate::context_repos::ContextStatus]) -> Option<String> {
     if seen_contexts(contexts) == seen {
         return None;
@@ -820,7 +833,7 @@ pub struct Thread {
     /// The drafts the assistant was shown, by ref (it edits and deletes them by ref).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub draft_refs: Vec<DraftRef>,
-    /// What its assistant was last told about the other repositories (`.wispy.toml`).
+    /// What its assistant was last told about the other repositories.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contexts: Vec<SeenContext>,
 }

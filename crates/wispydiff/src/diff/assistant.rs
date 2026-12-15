@@ -17,7 +17,7 @@ use gpui_kit::{
     anchored, deferred, div, px, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     KeyBinding, Render, ScrollHandle, SharedString, Subscription, Task, TestSupportExt, Window,
 };
-use wispy_core::assistant::{AskedLines, AssistantModel, AssistantEvent, CommentAction, CommentOutcome, Provider, Selection, Thread};
+use wispy_core::assistant::{AskedLines, AssistantModel, AssistantEvent, CommentAction, CommentOutcome, Provider, RepoRequest, Selection, Thread};
 use wispy_core::github::PullRequest;
 use wispy_core::context_repos::ContextState;
 use wispy_core::service::{ContextOverview, NewThread};
@@ -69,6 +69,8 @@ pub(super) struct Pending {
     comments: Vec<CommentOutcome>,
     /// The other repository the assistant waits for, while it waits.
     pub(super) waiting: Option<String>,
+    /// Other repositories it asks to read, until the reviewer answers.
+    pub(super) requests: Vec<RepoRequest>,
 }
 
 enum SignIn {
@@ -141,7 +143,7 @@ pub struct AssistantPanel {
     note: Option<String>,
     pub threads: Vec<Thread>,
     pub(super) pending: Option<Pending>,
-    /// The other repositories (`.wispy.toml`) at the head in view, and which head that is.
+    /// The other repositories the assistant may read in the stack in view, and which stack that is.
     pub(super) context: Option<ContextOverview>,
     context_for: Option<(String, usize)>,
     _context: Option<Task<()>>,
@@ -515,7 +517,27 @@ impl AssistantPanel {
         cx.notify();
     }
 
-    /// Reads which other repositories the head in view names (starting their downloads), and
+    /// Answers the assistant's request to read another repository.
+    pub(super) fn answer_request(&mut self, id: &str, allow: bool, cx: &mut Context<Self>) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.requests.retain(|r| r.id != id);
+        }
+        self.backend.answer_repo_request(id, allow);
+        cx.notify();
+    }
+
+    /// Stops letting the assistant read a repository the reviewer allowed.
+    pub(super) fn forget_context(&mut self, name: String, cx: &mut Context<Self>) {
+        let forgotten = self.backend.forget_context(self.stack_id.clone(), name);
+        self._context = Some(cx.spawn(async move |this, cx| {
+            if let Err(e) = forgotten.await {
+                eprintln!("forget context: {e}");
+            }
+            let _ = this.update(cx, |this, cx| this.load_context(cx));
+        }));
+    }
+
+    /// Reads which other repositories the assistant may read here (starting their downloads), and
     /// reads it again once the downloads have ended.
     fn load_context(&mut self, cx: &mut Context<Self>) {
         let at = (self.stack_id.clone(), self.hi);
@@ -524,7 +546,7 @@ impl AssistantPanel {
             return;
         }
         let backend = self.backend.clone();
-        let overview = backend.context_overview(at.0.clone(), at.1);
+        let overview = backend.context_overview(at.0.clone());
         self._context = Some(cx.spawn(async move |this, cx| {
             let show = |overview: ContextOverview, cx: &mut gpui_kit::AsyncApp| {
                 let downloading = overview.contexts.iter().any(|c| matches!(c.state, ContextState::Fetching | ContextState::Missing));
@@ -539,7 +561,7 @@ impl AssistantPanel {
             };
             let Ok(overview) = overview.await else { return };
             if show(overview, cx) {
-                if let Ok(overview) = backend.wait_contexts(at.0.clone(), at.1).await {
+                if let Ok(overview) = backend.wait_contexts(at.0.clone()).await {
                     show(overview, cx);
                 }
             }
@@ -711,7 +733,7 @@ impl AssistantPanel {
     fn ask(&mut self, question: String, lines: Vec<AskedLines>, choice: (Provider, Option<String>, Option<String>), cx: &mut Context<Self>) {
         let thread_id = self.active.clone();
         let shown_lines = lines.iter().map(|(s, _)| s.clone()).collect();
-        self.pending = Some(Pending { thread_id: thread_id.clone(), question: question.clone(), lines: shown_lines, text: String::new(), comments: Vec::new(), waiting: None });
+        self.pending = Some(Pending { thread_id: thread_id.clone(), question: question.clone(), lines: shown_lines, text: String::new(), comments: Vec::new(), waiting: None, requests: Vec::new() });
         // Files hidden by the filter are named to the assistant but their diff is left out.
         // A follow-up goes on with the model and effort chosen now (the agent stays).
         let retune = thread_id.as_ref().map(|_| (choice.1.clone(), choice.2.clone()));
@@ -733,6 +755,12 @@ impl AssistantPanel {
                         AssistantEvent::Delta { text } => pending.text.push_str(&text),
                         AssistantEvent::Text { text } => pending.text = text,
                         AssistantEvent::Context { name, waiting } => pending.waiting = waiting.then_some(name),
+                        AssistantEvent::RepoRequest { request, open } => {
+                            pending.requests.retain(|r| r.id != request.id);
+                            if open {
+                                pending.requests.push(request);
+                            }
+                        }
                         AssistantEvent::Comment { outcome } => {
                             // The assistant changed the drafts mid-answer: show them right away.
                             let ok = outcome.error.is_none();
@@ -1200,6 +1228,7 @@ impl Render for AssistantPanel {
                         .gap(u(6.))
                         .child(answer)
                         .children(waiting)
+                        .children(pd.requests.iter().enumerate().map(|(i, request)| self.render_request(i, request, cx)))
                         .when(!pd.comments.is_empty(), |d| d.child(self.comment_cards("pending", &pd.comments, &opts, cx))),
                 )
         });
@@ -1377,11 +1406,11 @@ impl AssistantPanel {
             .into_any_element()
     }
 
-    /// The other repositories the assistant can read (`.wispy.toml`), a quiet line above the
-    /// question: each name, how far its download is, and in its tooltip which commit it's at;
-    /// problems with the file below.
+    /// The other repositories the reviewer let the assistant read, a quiet line above the
+    /// question: each name, how far its download is, in its tooltip which commit it's at, and a ×
+    /// that forgets it.
     fn render_context(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let overview = self.context.as_ref().filter(|o| !o.contexts.is_empty() || !o.problems.is_empty())?;
+        let overview = self.context.as_ref().filter(|o| !o.contexts.is_empty())?;
         let p = palette(cx).clone();
         let entries = overview.contexts.iter().enumerate().map(|(i, status)| {
             let entry = &status.entry;
@@ -1390,16 +1419,29 @@ impl AssistantPanel {
                 ContextState::Fetching | ContextState::Missing => (" (downloading…)".to_string(), format!("{} · downloading", entry.label())),
                 ContextState::Failed { error } => (" (unavailable)".to_string(), format!("{} · {error}", entry.label())),
             };
-            let tip = match &entry.description {
-                Some(d) => format!("{tip}\n{d}"),
-                None => tip,
-            };
+            let tip = format!("{tip}\nAllowed by you for this repository's reviews");
+            let name = entry.name.clone();
+            let forget = div()
+                .id(SharedString::from(format!("assistant-context-forget-{i}")))
+                .px(u(2.))
+                .cursor_pointer()
+                .hover(|d| d.text_color(p.fg))
+                .child("×")
+                .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Don't let the assistant read it any more").build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| this.forget_context(name.clone(), cx)))
+                .test_support();
             div()
-                .id(SharedString::from(format!("assistant-context-{i}")))
-                .when(matches!(status.state, ContextState::Failed { .. }), |d| d.text_color(p.del_fg))
-                .child(format!("{}{suffix}", entry.name))
-                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-                .test_support()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("assistant-context-{i}")))
+                        .when(matches!(status.state, ContextState::Failed { .. }), |d| d.text_color(p.del_fg))
+                        .child(format!("{}{suffix}", entry.name))
+                        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                        .test_support(),
+                )
+                .child(forget)
         });
         let mut names = div().flex().flex_wrap().gap(u(4.));
         for (i, entry) in entries.enumerate() {
@@ -1417,11 +1459,54 @@ impl AssistantPanel {
                 .px(u(2.))
                 .text_size(u(11.))
                 .text_color(p.fg_muted)
-                .when(!overview.contexts.is_empty(), |d| d.child(div().flex().gap(u(4.)).child("Context:").child(names)))
-                .children(overview.problems.iter().map(|problem| div().text_color(p.del_fg).child(problem.clone())))
+                .child(div().flex().gap(u(4.)).child("Context:").child(names))
                 .test_support()
                 .into_any_element(),
         )
+    }
+
+    /// The assistant's request to read another repository: what and why, Allow / Don't allow.
+    fn render_request(&self, i: usize, request: &RepoRequest, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx).clone();
+        let entry = &request.entry;
+        let paths = match entry.paths.is_empty() {
+            true => String::new(),
+            false => format!(" (only {})", entry.paths.join(", ")),
+        };
+        let (allow, deny) = (request.id.clone(), request.id.clone());
+        div()
+            .id(SharedString::from(format!("assistant-request-{i}")))
+            .flex()
+            .flex_col()
+            .gap(u(6.))
+            .p(u(8.))
+            .rounded(u(6.))
+            .border_1()
+            .border_color(p.accent)
+            .text_size(u(12.))
+            .child(div().child(format!("The assistant asks to read {}{paths}.", entry.label())))
+            .when(!request.reason.is_empty(), |d| d.child(div().text_color(p.fg_muted).child(request.reason.clone())))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(8.))
+                    .child(
+                        button("Allow", true, cx)
+                            .id(SharedString::from(format!("assistant-request-allow-{i}")))
+                            .on_click(cx.listener(move |this, _, _, cx| this.answer_request(&allow, true, cx)))
+                            .test_support(),
+                    )
+                    .child(
+                        button("Don't allow", false, cx)
+                            .id(SharedString::from(format!("assistant-request-deny-{i}")))
+                            .on_click(cx.listener(move |this, _, _, cx| this.answer_request(&deny, false, cx)))
+                            .test_support(),
+                    )
+                    .child(div().text_size(u(11.)).text_color(p.fg_muted).child("Stays readable in this repository's reviews")),
+            )
+            .test_support()
+            .into_any_element()
     }
 
     /// The question box as one card: the text, then the agent / model / effort chip and send.
