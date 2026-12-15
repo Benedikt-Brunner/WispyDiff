@@ -741,6 +741,26 @@ impl Backend {
         async move { task.await.map_err(|e| e.to_string())? }
     }
 
+    /// Which commit last changed each line of `path` on the head of stack PR `pr_index` (the
+    /// read-only file view).
+    pub fn blame_file(
+        self: &Arc<Self>,
+        stack_id: String,
+        pr_index: usize,
+        path: String,
+    ) -> impl Future<Output = Result<Arc<wispy_core::blame::Blame>, String>> + Send + 'static {
+        let backend = self.clone();
+        let task = self.runtime().spawn(async move {
+            let (snapshot, service) = (backend.snapshot_of(&stack_id)?, backend.service()?);
+            let commit = snapshot.heads.get(pr_index).cloned().ok_or("no such PR")?;
+            backend
+                .blocking(move || service.blame(&snapshot, &commit, &path))
+                .await
+                .map(Arc::new)
+        });
+        async move { task.await.map_err(|e| e.to_string())? }
+    }
+
     /// Opens blamed commit `sha` in the browser: the PR it was merged through, else the commit.
     /// Returns the URL opened.
     pub fn open_commit(

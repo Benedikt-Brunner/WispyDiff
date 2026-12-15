@@ -11,6 +11,14 @@ impl DiffViewer {
         }
     }
 
+    /// The commit the read-only file view blames for line `line`, once its blame has loaded.
+    pub fn file_view_blamed_commit(&self, line: u32) -> Option<String> {
+        match self.file_view.as_ref()?.blame.as_ref()? {
+            blame::BlameState::Ready(blame) => blame.at(line).map(|(_, c)| c.sha.clone()),
+            _ => None,
+        }
+    }
+
     /// The real insert padding before a thread/draft/composer card.
     pub fn comment_card_indent(&self, cx: &App) -> Pixels {
         let digits = self

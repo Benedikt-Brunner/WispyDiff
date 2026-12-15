@@ -9,6 +9,7 @@ use gpui_kit::{
 };
 use wispy_core::highlight::Seg;
 
+use super::blame::{render_blame_cell, BlameState};
 use super::DiffViewer;
 use crate::text::{code_line, highlight_bytes, original_byte};
 use crate::ui::{link_button, palette, u};
@@ -27,6 +28,8 @@ pub struct FileViewState {
     longest: usize,
     /// Selected text, by (line index, byte of the tab-expanded line).
     pub selection: Option<FileSelection>,
+    /// Who last changed each line, asked for once blame mode (`⇧B`) is on.
+    pub blame: Option<BlameState>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,6 +73,7 @@ impl FileViewState {
             scroll: UniformListScrollHandle::new(),
             longest: 0,
             selection: None,
+            blame: None,
         }
     }
 
@@ -103,8 +107,33 @@ impl FileViewState {
 }
 
 impl DiffViewer {
+    /// The open file view's blame while blame mode is on, loading it when missing.
+    fn file_view_blame(&mut self, cx: &mut Context<Self>) -> Option<Result<std::sync::Arc<wispy_core::blame::Blame>, Option<gpui_kit::SharedString>>> {
+        let view = self.file_view.as_mut().filter(|_| self.blame_on)?;
+        if view.blame.is_none() {
+            view.blame = Some(BlameState::Loading);
+            let path = view.path.clone();
+            let task = self.backend.blame_file(self.stack_id.clone(), self.hi, path.clone());
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(view) = this.file_view.as_mut().filter(|v| v.path == path) {
+                        view.blame = Some(match result {
+                            Ok(blame) => BlameState::Ready(blame),
+                            Err(err) => BlameState::Failed(err.into()),
+                        });
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        view.blame.as_ref().map(BlameState::shown)
+    }
+
     pub fn render_file_view(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx).clone();
+        let blame = self.file_view_blame(cx);
         let Some(view) = &self.file_view else { return div().into_any_element() };
         let (line, end) = (view.line, view.end);
         let lines = view.lines.clone().unwrap_or_default();
@@ -114,7 +143,7 @@ impl DiffViewer {
         let palette_for_rows = p.clone();
         let selection = view.selection;
         let weak = cx.entity().downgrade();
-        let rows = uniform_list("file-view-rows", count, move |range, _, _| {
+        let rows = uniform_list("file-view-rows", count, move |range, _, cx| {
             range
                 .map(|i| {
                     let n = i as u32 + 1;
@@ -133,10 +162,16 @@ impl DiffViewer {
                     let layout = styled.layout().clone();
                     let (down_layout, move_layout) = (layout.clone(), layout);
                     let (down, moved, up) = (weak.clone(), weak.clone(), weak.clone());
+                    // Every line has one; the commit is named on the first line of each run.
+                    let blame_cell = blame.as_ref().map(|state| {
+                        let previous = i.checked_sub(1).map(|_| n - 1);
+                        render_blame_cell(("file-view-blame", i).into(), Some(state), Some(n), previous, weak.clone(), cx)
+                    });
                     div()
                         .h(u(20.))
                         .flex()
                         .when(flashed, |d| d.bg(palette_for_rows.selection))
+                        .children(blame_cell)
                         .child(div().w(u(digits as f32 * 7.5 + 16.)).flex_none().pr(u(8.)).flex().justify_end().text_color(palette_for_rows.fg_muted).child(n.to_string()))
                         .child(
                             div()
