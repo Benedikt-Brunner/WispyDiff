@@ -304,7 +304,7 @@ impl Backend {
         let cache = Cache::open(&self.data_dir.join("cache.sqlite")).map_err(|e| e.to_string())?;
         let store = RepoStore::new(self.data_dir.join("repos"), Some(token));
         let service = PrService::new(github, store, cache, Highlighter::new());
-        // Tests: GitHub repositories named in `.wispy.toml` come from local ones.
+        // Tests: the other GitHub repositories the assistant reads come from local ones.
         Ok(match std::env::var("WISPY_GITHUB_GIT_BASE") {
             Ok(base) => service.with_github_base(&base),
             Err(_) => service,
@@ -1344,31 +1344,41 @@ impl Backend {
         async move { task.await.map_err(|e| e.to_string())? }
     }
 
-    /// The other repositories (`.wispy.toml`) at the head of stack PR `hi`, and how far their
-    /// checkouts are; starts the downloads that are due.
-    pub fn context_overview(
-        self: &Arc<Self>,
-        stack_id: String,
-        hi: usize,
-    ) -> impl Future<Output = Result<wispy_core::service::ContextOverview, String>> + Send + 'static {
+    /// The other repositories the assistant may read when reviewing the stack's repository, and
+    /// how far their checkouts are; starts the downloads that are due.
+    pub fn context_overview(self: &Arc<Self>, stack_id: String) -> impl Future<Output = Result<wispy_core::service::ContextOverview, String>> + Send + 'static {
         let backend = self.clone();
         let task = self.runtime().spawn(async move {
             let (snapshot, service) = (backend.snapshot_of(&stack_id)?, backend.service()?);
-            backend.blocking(move || service.context_overview(&snapshot, hi)).await
+            backend.blocking(move || service.context_overview(snapshot.repo_slug())).await
         });
         async move { task.await.map_err(|e| e.to_string())? }
     }
 
-    /// Resolves once the other repositories' downloads for stack PR `hi` have ended.
-    pub fn wait_contexts(
-        self: &Arc<Self>,
-        stack_id: String,
-        hi: usize,
-    ) -> impl Future<Output = Result<wispy_core::service::ContextOverview, String>> + Send + 'static {
+    /// The reviewer's answer to the assistant's request to read another repository.
+    pub fn answer_repo_request(&self, id: &str, allow: bool) {
+        if let Ok(service) = self.service() {
+            service.answer_repo_request(id, allow);
+        }
+    }
+
+    /// Stops letting the assistant read the repository `name` the reviewer allowed for the
+    /// stack's repository.
+    pub fn forget_context(self: &Arc<Self>, stack_id: String, name: String) -> impl Future<Output = Result<(), String>> + Send + 'static {
         let backend = self.clone();
         let task = self.runtime().spawn(async move {
             let (snapshot, service) = (backend.snapshot_of(&stack_id)?, backend.service()?);
-            backend.blocking(move || service.wait_contexts(&snapshot, hi)).await
+            backend.blocking(move || service.forget_context(snapshot.repo_slug(), &name)).await
+        });
+        async move { task.await.map_err(|e| e.to_string())? }
+    }
+
+    /// Resolves once the downloads [`Backend::context_overview`] started have ended.
+    pub fn wait_contexts(self: &Arc<Self>, stack_id: String) -> impl Future<Output = Result<wispy_core::service::ContextOverview, String>> + Send + 'static {
+        let backend = self.clone();
+        let task = self.runtime().spawn(async move {
+            let (snapshot, service) = (backend.snapshot_of(&stack_id)?, backend.service()?);
+            backend.blocking(move || service.wait_contexts(snapshot.repo_slug())).await
         });
         async move { task.await.map_err(|e| e.to_string())? }
     }

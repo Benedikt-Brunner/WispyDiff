@@ -4,14 +4,13 @@ use std::time::Duration;
 
 use support::OriginRepo;
 use wispy_core::context_repos::{ContextRepos, ContextState};
-use wispy_core::wispy_config::{ContextEntry, Source};
+use wispy_core::context_entry::{ContextEntry, Source};
 
 fn entry(name: &str, origin: &OriginRepo, git_ref: Option<&str>, paths: &[&str]) -> ContextEntry {
     ContextEntry {
         name: name.into(),
         source: Source::Url(origin.url()),
         git_ref: git_ref.map(str::to_string),
-        description: None,
         paths: paths.iter().map(|p| p.to_string()).collect(),
     }
 }
@@ -162,7 +161,7 @@ fn clones_github_repositories_from_the_github_base() {
     std::os::unix::fs::symlink(origin.path(), base.path().join("acme/platform.git")).unwrap();
     let data = tempfile::tempdir().unwrap();
     let repos = ContextRepos::new(data.path().join("context"), Some("t0ken".into()), format!("file://{}", base.path().display()));
-    let github = ContextEntry { name: "platform".into(), source: Source::GitHub { owner: "acme".into(), repo: "platform".into() }, git_ref: None, description: None, paths: vec![] };
+    let github = ContextEntry { name: "platform".into(), source: Source::GitHub { owner: "acme".into(), repo: "platform".into() }, git_ref: None, paths: vec![] };
     assert_eq!(repos.url(&github.source), format!("file://{}/acme/platform.git", base.path().display()));
     repos.ensure(&github, Duration::ZERO).unwrap();
     assert!(ready(&repos, &github).1.join("README.md").exists());

@@ -1102,49 +1102,56 @@ async fn detached_window_reopens_at_its_last_size(cx: &mut TestAppContext) {
     ui.close(cx).await;
 }
 
-// The other repositories a `.wispy.toml` names: listed above the question once downloaded, read
-// by the assistant (`--add-dir`), and waited for through its tool.
+// The assistant asks to read another repository: a card asks the reviewer, Allow checks it out
+// for the assistant, and it's listed above the question (with × to forget it) from then on.
 #[gpui_kit::test]
-async fn shows_and_reads_the_other_repositories_the_repo_names(cx: &mut TestAppContext) {
+async fn asks_before_the_assistant_reads_another_repository(cx: &mut TestAppContext) {
     let f = Fixture::new();
-    // The framework, on "GitHub".
     let github = tempfile::tempdir().unwrap();
-    let platform = github.path().join("acme/platform.git");
-    fs::create_dir_all(platform.join("src")).unwrap();
-    fs::write(platform.join("src/Kernel.php"), "<?php\nclass Kernel {}\n").unwrap();
+    let framework = github.path().join("acme/framework.git");
+    fs::create_dir_all(framework.join("src")).unwrap();
+    fs::write(framework.join("src/Kernel.php"), "<?php\nclass Kernel {}\n").unwrap();
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git").current_dir(&platform).env("GIT_CONFIG_GLOBAL", "/dev/null").args(args).output().unwrap();
+        let out = std::process::Command::new("git").current_dir(&framework).env("GIT_CONFIG_GLOBAL", "/dev/null").args(args).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     };
     git(&["init", "--quiet", "-b", "main"]);
     git(&["add", "-A"]);
-    git(&["-c", "user.name=T", "-c", "user.email=t@t", "commit", "--quiet", "-m", "platform"]);
+    git(&["-c", "user.name=T", "-c", "user.email=t@t", "commit", "--quiet", "-m", "framework"]);
     std::env::set_var("WISPY_GITHUB_GIT_BASE", format!("file://{}", github.path().display()));
-    f.push(".wispy.toml", "version = 1\n\n[[context]]\nname = \"platform\"\nrepo = \"acme/platform\"\nref = \"main\"\ndescription = \"The framework.\"\n\n[[context]]\nname = \"Bad\"\nrepo = \"acme/x\"\n");
 
     let ui = Ui::mount(cx, &f);
     ui.open(cx, 5).await;
     open(&ui, cx).await;
-    ui.wait(cx, "the other repository downloaded", |cx| {
-        panel(&ui, cx).read(cx).testing_context().is_some_and(|o| o.contexts.first().is_some_and(|c| c.ready().is_some()))
+    ui.input(cx, r#"tools:[["request_repository", {"repo": "acme/framework", "reason": "How does the Kernel boot?"}]]"#);
+    ui.keys(cx, "enter");
+    ui.wait(cx, "the assistant asks", |cx| !panel(&ui, cx).read(cx).testing_repo_requests().is_empty()).await;
+    let request = panel(&ui, cx).read_with(cx, |p, _| p.testing_repo_requests()[0].clone());
+    assert_eq!(request.entry.label(), "acme/framework");
+    assert_eq!(request.reason, "How does the Kernel boot?");
+    ui.frame(cx);
+    click_element(&ui, cx, "assistant-request-allow-0");
+    ui.wait(cx, "assistant completed turn", |cx| active(&ui, cx).is_some_and(|t| t.messages.len() >= 2)).await;
+    let answer = active(&ui, cx).unwrap().messages[1].text.clone();
+    assert!(answer.contains("request_repository: `framework` (acme/framework at commit"), "{answer}");
+    assert!(panel(&ui, cx).read_with(cx, |p, _| p.testing_repo_requests().is_empty()));
+
+    ui.wait(cx, "the allowed repository listed", |cx| {
+        panel(&ui, cx).read(cx).testing_context().is_some_and(|o| o.contexts.len() == 1 && o.contexts[0].entry.name == "framework" && o.contexts[0].ready().is_some())
     })
     .await;
-    let overview = panel(&ui, cx).read_with(cx, |p, _| p.testing_context().cloned().unwrap());
-    assert_eq!(overview.contexts.len(), 1);
-    assert!(overview.problems.iter().any(|p| p.contains("name `Bad` may only use")), "{:?}", overview.problems);
     ui.frame(cx);
     let shown = ui.snapshots(cx);
-    for id in ["assistant-context", "assistant-context-0"] {
-        assert!(shown.iter().any(|s| s.visible() && s.path().last() == Some(&gpui_kit::ElementId::Name(id.into()))), "{id} is shown");
-    }
-
-    let thread = ask(&ui, cx, r#"tools:[["wait_for_context", {"name": "platform"}]]"#).await;
-    let answer = &thread.messages.last().unwrap().text;
-    assert!(answer.contains("`platform` (acme/platform @ main at commit"), "{answer}");
-    let (_, path) = overview.contexts[0].ready().unwrap();
-    let call = latest_call(&f);
-    assert!(args(&call).windows(2).any(|w| w == ["--add-dir", path.to_str().unwrap()]), "{:?}", args(&call));
-    assert!(call["prompt"].as_str().unwrap().contains(&format!("- `platform`: acme/platform @ main at commit")), "{}", call["prompt"]);
+    assert!(shown.iter().any(|s| s.visible() && s.path().last() == Some(&gpui_kit::ElementId::Name("assistant-context-0".into()))), "listed");
+    // The next question reads it directly (`a` focuses the question again after the click).
+    open(&ui, cx).await;
+    let thread = ask(&ui, cx, "And now?").await;
+    assert!(!thread.messages.last().unwrap().error);
+    let (_, path) = panel(&ui, cx).read_with(cx, |p, _| p.testing_context().unwrap().contexts[0].ready().map(|(c, p)| (c.to_string(), p.to_path_buf())).unwrap());
+    assert!(args(&latest_call(&f)).windows(2).any(|w| w == ["--add-dir", path.to_str().unwrap()]), "{:?}", args(&latest_call(&f)));
+    ui.frame(cx);
+    click_element(&ui, cx, "assistant-context-forget-0");
+    ui.wait(cx, "the repository forgotten", |cx| panel(&ui, cx).read(cx).testing_context().is_some_and(|o| o.contexts.is_empty())).await;
     std::env::remove_var("WISPY_GITHUB_GIT_BASE");
     ui.close(cx).await;
 }

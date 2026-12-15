@@ -1,7 +1,7 @@
-//! Read-only checkouts of the external repositories a `.wispy.toml` names, for the assistant.
+//! Read-only checkouts of the other repositories the reviewer let the assistant read.
 //!
 //! One bare clone per repository and one checkout per entry (repository, ref and paths), shared
-//! by every PR and project that names it, under the data dir:
+//! by every reviewed repository it's allowed for, under the data dir:
 //!
 //! - `repos/<repo>.git`: depth-1, blobless; only the blobs of the checked-out paths are fetched.
 //! - `trees/<entry>/<commit>/`: the checkout. A new commit is checked out next to the old one and
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::drafts::{new_id, now};
 use crate::error::{Error, Result};
 use crate::git::Git;
-use crate::wispy_config::{is_commit, ContextEntry, Source};
+use crate::context_entry::{is_commit, ContextEntry, Source};
 
 /// A branch is checked for new commits at most this often.
 pub const REFRESH_AFTER: Duration = Duration::from_secs(3600);
@@ -401,8 +401,8 @@ impl ContextRepos {
         Ok(removed)
     }
 
-    /// The checkouts' entries are named by `url`, ref and paths: the same entry in two projects'
-    /// configs shares one checkout.
+    /// The checkouts' entries are named by `url`, ref and paths: the same repository allowed for
+    /// two reviewed repositories shares one checkout.
     fn key(&self, entry: &ContextEntry) -> String {
         let url = self.url(&entry.source);
         let identity = format!("{url}\n{}\n{}", entry.git_ref.as_deref().unwrap_or(""), entry.paths.join("\n"));

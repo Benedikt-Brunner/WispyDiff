@@ -259,7 +259,7 @@ fn inbox_entries_tell_what_i_reviewed_and_whether_it_changed_since() {
 
 #[tokio::test]
 async fn prefetching_makes_a_group_ready_and_finished_prs_are_evicted() {
-    // The repository its `.wispy.toml` names, on "GitHub".
+    // A repository the reviewer let the assistant read when reviewing it, on "GitHub".
     let platform = OriginRepo::init();
     platform.write("Kernel.php", "<?php\n");
     platform.commit("platform");
@@ -273,7 +273,6 @@ async fn prefetching_makes_a_group_ready_and_finished_prs_are_evicted() {
     origin.commit("base");
     origin.checkout_new("feature");
     origin.write("a.php", "<?php\n$a = 2;\n");
-    origin.write(".wispy.toml", "version = 1\n[[context]]\nname = \"platform\"\nrepo = \"acme/platform\"\n");
     let head = origin.commit("change");
     origin.publish_pr(4, "feature");
     let url = origin.url();
@@ -312,6 +311,7 @@ async fn prefetching_makes_a_group_ready_and_finished_prs_are_evicted() {
         Highlighter::new(),
     )
     .with_github_base(&format!("file://{}", github.path().display()));
+    service.allow_context("acme/shop", &wispy_core::context_entry::requested_entry("acme/platform", None, &[], &[]).unwrap()).unwrap();
 
     let groups = service.refresh_inbox().await.unwrap();
     assert_eq!(service.cached_inbox().unwrap(), groups);
@@ -330,11 +330,11 @@ async fn prefetching_makes_a_group_ready_and_finished_prs_are_evicted() {
     let git = wispy_core::git::Git::new(data.path().join("repos/acme/shop.git"), None);
     let listing = git.run_string(&["rev-list", "--objects", "--missing=print", "--no-walk", &snapshot.heads[0]]).unwrap();
     assert!(!listing.contains('?'), "every file of the head is downloaded, so search works offline");
-    // The repository `.wispy.toml` names downloads in the background.
-    let overview = service.wait_contexts(&snapshot, 0).unwrap();
+    // The repository the assistant may read downloads in the background.
+    let overview = service.wait_contexts("acme/shop").unwrap();
     let trees = data.path().join("context/trees");
     let checkout = |trees: &std::path::Path| std::fs::read_dir(trees).ok().and_then(|mut d| d.next()).is_some();
-    assert!(checkout(&trees), "the repository `.wispy.toml` names is checked out too");
+    assert!(checkout(&trees), "the repository the assistant may read is checked out too");
     assert!(overview.contexts[0].ready().is_some_and(|(_, path)| path.join("Kernel.php").exists()), "{overview:?}");
 
     // Still listed: kept.
@@ -347,9 +347,12 @@ async fn prefetching_makes_a_group_ready_and_finished_prs_are_evicted() {
         .respond_with(ResponseTemplate::new(200).set_body_json(merged))
         .mount(&server)
         .await;
-    assert!(checkout(&trees), "kept while a cached stack names it");
     assert_eq!(service.evict_finished(&[]).await.unwrap(), 1);
-    assert!(!checkout(&trees), "nothing cached names it any more");
+    assert!(checkout(&trees), "kept while the assistant may read it");
+    service.forget_context("acme/shop", "platform").unwrap();
+    // Nothing more to evict, but the cleanup runs.
+    assert_eq!(service.evict_finished(&[]).await.unwrap(), 0);
+    assert!(!checkout(&trees), "forgotten: deleted");
     assert!(service.cached_stack(&pr).unwrap().is_none());
     assert!(service.cached_range(&snapshot, 0, 0).unwrap().is_none());
 }
