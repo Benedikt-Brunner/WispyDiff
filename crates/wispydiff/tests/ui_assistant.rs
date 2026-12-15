@@ -1,5 +1,6 @@
 //! Real-root ports of assistant.e2e.ts. Fake CLIs still use the production MCP server.
 mod ui_c_support;
+use std::fs;
 use gpui_kit::{point, px, AppContext, Entity, TestAppContext};
 use ui_c_support::*;
 use wispy_core::assistant::{CommentAction, Thread};
@@ -1098,5 +1099,52 @@ async fn detached_window_reopens_at_its_last_size(cx: &mut TestAppContext) {
     let reopened = assistant_window(&ui, cx).unwrap();
     let size = cx.update_window(reopened, |_, w, _| w.window_bounds().get_bounds().size).unwrap();
     assert_eq!(size, gpui_kit::size(px(700.), px(500.)));
+    ui.close(cx).await;
+}
+
+// The other repositories a `.wispy.toml` names: listed above the question once downloaded, read
+// by the assistant (`--add-dir`), and waited for through its tool.
+#[gpui_kit::test]
+async fn shows_and_reads_the_other_repositories_the_repo_names(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    // The framework, on "GitHub".
+    let github = tempfile::tempdir().unwrap();
+    let platform = github.path().join("acme/platform.git");
+    fs::create_dir_all(platform.join("src")).unwrap();
+    fs::write(platform.join("src/Kernel.php"), "<?php\nclass Kernel {}\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").current_dir(&platform).env("GIT_CONFIG_GLOBAL", "/dev/null").args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "--quiet", "-b", "main"]);
+    git(&["add", "-A"]);
+    git(&["-c", "user.name=T", "-c", "user.email=t@t", "commit", "--quiet", "-m", "platform"]);
+    std::env::set_var("WISPY_GITHUB_GIT_BASE", format!("file://{}", github.path().display()));
+    f.push(".wispy.toml", "version = 1\n\n[[context]]\nname = \"platform\"\nrepo = \"acme/platform\"\nref = \"main\"\ndescription = \"The framework.\"\n\n[[context]]\nname = \"Bad\"\nrepo = \"acme/x\"\n");
+
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 5).await;
+    open(&ui, cx).await;
+    ui.wait(cx, "the other repository downloaded", |cx| {
+        panel(&ui, cx).read(cx).testing_context().is_some_and(|o| o.contexts.first().is_some_and(|c| c.ready().is_some()))
+    })
+    .await;
+    let overview = panel(&ui, cx).read_with(cx, |p, _| p.testing_context().cloned().unwrap());
+    assert_eq!(overview.contexts.len(), 1);
+    assert!(overview.problems.iter().any(|p| p.contains("name `Bad` may only use")), "{:?}", overview.problems);
+    ui.frame(cx);
+    let shown = ui.snapshots(cx);
+    for id in ["assistant-context", "assistant-context-0"] {
+        assert!(shown.iter().any(|s| s.visible() && s.path().last() == Some(&gpui_kit::ElementId::Name(id.into()))), "{id} is shown");
+    }
+
+    let thread = ask(&ui, cx, r#"tools:[["wait_for_context", {"name": "platform"}]]"#).await;
+    let answer = &thread.messages.last().unwrap().text;
+    assert!(answer.contains("`platform` (acme/platform @ main at commit"), "{answer}");
+    let (_, path) = overview.contexts[0].ready().unwrap();
+    let call = latest_call(&f);
+    assert!(args(&call).windows(2).any(|w| w == ["--add-dir", path.to_str().unwrap()]), "{:?}", args(&call));
+    assert!(call["prompt"].as_str().unwrap().contains(&format!("- `platform`: acme/platform @ main at commit")), "{}", call["prompt"]);
+    std::env::remove_var("WISPY_GITHUB_GIT_BASE");
     ui.close(cx).await;
 }

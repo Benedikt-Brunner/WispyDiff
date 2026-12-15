@@ -13,6 +13,14 @@ impl assistant::AssistantPanel {
     pub fn testing_pending_text(&self) -> Option<&str> {
         self.pending.as_ref().map(|p| p.text.as_str())
     }
+    /// The other repository the assistant waits for, while it waits.
+    pub fn testing_waiting(&self) -> Option<&str> {
+        self.pending.as_ref().and_then(|p| p.waiting.as_deref())
+    }
+    /// The other repositories (`.wispy.toml`) the panel shows for the head in view.
+    pub fn testing_context(&self) -> Option<&wispy_core::service::ContextOverview> {
+        self.context.as_ref()
+    }
     /// Where the conversation is shown (the scrolled area, without its padding).
     pub fn testing_conversation_bounds(&self) -> gpui_kit::Bounds<gpui_kit::Pixels> {
         self.scroll.bounds()

@@ -303,7 +303,12 @@ impl Backend {
         let github = GitHubClient::new(api_base, token.clone()).map_err(|e| e.to_string())?;
         let cache = Cache::open(&self.data_dir.join("cache.sqlite")).map_err(|e| e.to_string())?;
         let store = RepoStore::new(self.data_dir.join("repos"), Some(token));
-        Ok(PrService::new(github, store, cache, Highlighter::new()))
+        let service = PrService::new(github, store, cache, Highlighter::new());
+        // Tests: GitHub repositories named in `.wispy.toml` come from local ones.
+        Ok(match std::env::var("WISPY_GITHUB_GIT_BASE") {
+            Ok(base) => service.with_github_base(&base),
+            Err(_) => service,
+        })
     }
 
     /// Resolve the token and compile highlight queries now, not on the first open.
@@ -1335,6 +1340,35 @@ impl Backend {
                     )
                 })
                 .await
+        });
+        async move { task.await.map_err(|e| e.to_string())? }
+    }
+
+    /// The other repositories (`.wispy.toml`) at the head of stack PR `hi`, and how far their
+    /// checkouts are; starts the downloads that are due.
+    pub fn context_overview(
+        self: &Arc<Self>,
+        stack_id: String,
+        hi: usize,
+    ) -> impl Future<Output = Result<wispy_core::service::ContextOverview, String>> + Send + 'static {
+        let backend = self.clone();
+        let task = self.runtime().spawn(async move {
+            let (snapshot, service) = (backend.snapshot_of(&stack_id)?, backend.service()?);
+            backend.blocking(move || service.context_overview(&snapshot, hi)).await
+        });
+        async move { task.await.map_err(|e| e.to_string())? }
+    }
+
+    /// Resolves once the other repositories' downloads for stack PR `hi` have ended.
+    pub fn wait_contexts(
+        self: &Arc<Self>,
+        stack_id: String,
+        hi: usize,
+    ) -> impl Future<Output = Result<wispy_core::service::ContextOverview, String>> + Send + 'static {
+        let backend = self.clone();
+        let task = self.runtime().spawn(async move {
+            let (snapshot, service) = (backend.snapshot_of(&stack_id)?, backend.service()?);
+            backend.blocking(move || service.wait_contexts(&snapshot, hi)).await
         });
         async move { task.await.map_err(|e| e.to_string())? }
     }
