@@ -28,7 +28,26 @@ pub(crate) struct ReviewTools<'a> {
     pr_views: Mutex<HashMap<usize, Arc<DiffView>>>,
     state: Mutex<(Vec<DraftRef>, Vec<CommentOutcome>)>,
     on_outcome: &'a (dyn Fn(&CommentOutcome) + Sync),
+    /// The other repositories `.wispy.toml` names (`wait_for_context`).
+    contexts: Option<Contexts<'a>>,
+    /// The turn is over: a wait still running gives up.
+    finished: std::sync::atomic::AtomicBool,
 }
+
+/// What `wait_for_context` works with.
+pub(crate) struct Contexts<'a> {
+    pub repos: crate::context_repos::ContextRepos,
+    pub entries: Vec<crate::wispy_config::ContextEntry>,
+    /// Hears when the assistant starts (`true`) and stops waiting for one.
+    pub on_waiting: &'a (dyn Fn(&str, bool) + Sync),
+    /// Checkouts it waited for, kept for the rest of the turn.
+    pub leases: Mutex<Vec<crate::context_repos::Lease>>,
+    /// Those that became available while it waited, by name, with their commit.
+    pub waited: Mutex<Vec<(String, String)>>,
+}
+
+/// How long `wait_for_context` waits for a download.
+const CONTEXT_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 impl<'a> ReviewTools<'a> {
     pub(crate) fn new(
@@ -40,12 +59,78 @@ impl<'a> ReviewTools<'a> {
         on_outcome: &'a (dyn Fn(&CommentOutcome) + Sync),
     ) -> Self {
         let checkout = format!("{}/", checkout.to_string_lossy());
-        ReviewTools { service, snapshot, range, checkout, view: OnceLock::new(), pr_views: Mutex::default(), state: Mutex::new((refs, Vec::new())), on_outcome }
+        ReviewTools {
+            service,
+            snapshot,
+            range,
+            checkout,
+            view: OnceLock::new(),
+            pr_views: Mutex::default(),
+            state: Mutex::new((refs, Vec::new())),
+            on_outcome,
+            contexts: None,
+            finished: Default::default(),
+        }
+    }
+
+    /// Offers `wait_for_context` for these other repositories.
+    pub(crate) fn with_contexts(mut self, contexts: Contexts<'a>) -> Self {
+        self.contexts = (!contexts.entries.is_empty()).then_some(contexts);
+        self
+    }
+
+    /// The turn is over (a `wait_for_context` still waiting returns).
+    pub(crate) fn finish_turn(&self) {
+        self.finished.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The other repositories that became available while the assistant waited for them.
+    pub(crate) fn waited(&self) -> Vec<(String, String)> {
+        self.contexts.as_ref().map(|c| c.waited.lock().unwrap_or_else(|p| p.into_inner()).clone()).unwrap_or_default()
     }
 
     /// The thread's refs and what the turn did.
     pub(crate) fn finish(self) -> (Vec<DraftRef>, Vec<CommentOutcome>) {
         self.state.into_inner().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Waits until another repository is checked out, and says where.
+    fn wait_for_context(&self, args: &Value) -> Result<String, String> {
+        let contexts = self.contexts.as_ref().ok_or("no other repositories are configured")?;
+        let name = string(args, "name")?;
+        let entry = contexts.entries.iter().find(|e| e.name == name).ok_or_else(|| {
+            let names: Vec<&str> = contexts.entries.iter().map(|e| e.name.as_str()).collect();
+            format!("there's no repository `{name}` (there are: {})", names.join(", "))
+        })?;
+        let waits = contexts.repos.status(entry).ready().is_none();
+        if waits {
+            (contexts.on_waiting)(&name, true);
+        }
+        let cancelled = || self.finished.load(std::sync::atomic::Ordering::SeqCst);
+        let status = contexts.repos.wait(entry, CONTEXT_WAIT, &cancelled);
+        if waits {
+            (contexts.on_waiting)(&name, false);
+        }
+        use crate::context_repos::ContextState;
+        match &status.state {
+            ContextState::Ready { commit, path } => {
+                contexts.leases.lock().unwrap_or_else(|p| p.into_inner()).push(contexts.repos.lease(path));
+                let mut waited = contexts.waited.lock().unwrap_or_else(|p| p.into_inner());
+                if !waited.iter().any(|(n, _)| *n == name) {
+                    waited.push((name.clone(), commit.clone()));
+                }
+                Ok(format!(
+                    "`{name}` ({} at commit {}) is checked out read-only in `{}`.",
+                    entry.label(),
+                    &commit[..commit.len().min(12)],
+                    path.display()
+                ))
+            }
+            ContextState::Failed { error } => Err(format!("`{name}` couldn't be downloaded ({error}); go on without it")),
+            ContextState::Fetching | ContextState::Missing => {
+                Err(format!("`{name}` is still downloading after {} minutes; go on without it", CONTEXT_WAIT.as_secs() / 60))
+            }
+        }
     }
 
     /// A file's diff across the range, or in one PR of the stack (`pr`).
@@ -247,7 +332,7 @@ impl<'a> ReviewTools<'a> {
 
 impl crate::mcp::Tools for ReviewTools<'_> {
     fn list(&self) -> Vec<Tool> {
-        vec![
+        let mut tools = vec![
             Tool {
                 name: "file_diff",
                 description: "Shows the diff of a file changed in the PRs in view: across the whole range by default, \
@@ -322,7 +407,21 @@ impl crate::mcp::Tools for ReviewTools<'_> {
                     "required": ["ref"],
                 }),
             },
-        ]
+        ];
+        if self.contexts.is_some() {
+            tools.push(Tool {
+                name: "wait_for_context",
+                description: "Waits until one of the other repositories you were told about is checked out (its first \
+                    download can take a minute or two) and returns where. Call it only when you need that repository's \
+                    code; it returns at once when it's already there.",
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "name": { "type": "string", "description": "The repository's name, as the prompt lists it." } },
+                    "required": ["name"],
+                }),
+            });
+        }
+        tools
     }
 
     fn call(&self, name: &str, args: &Value) -> Result<String, String> {
@@ -333,6 +432,7 @@ impl crate::mcp::Tools for ReviewTools<'_> {
             "list_drafts" => self.list(),
             "edit_draft" => self.change(CommentAction::Edit, args),
             "delete_draft" => self.change(CommentAction::Delete, args),
+            "wait_for_context" => self.wait_for_context(args),
             _ => Err(format!("there's no tool {name}")),
         }
     }

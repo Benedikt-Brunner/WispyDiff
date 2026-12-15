@@ -29,7 +29,7 @@ fn args(ask: &Ask) -> Vec<String> {
 }
 
 fn ask(provider: Provider, resume: Option<&str>) -> Ask {
-    Ask { provider, model: Some("m1".into()), effort: Some("high".into()), prompt: "q".into(), resume: resume.map(str::to_string), tools: None }
+    Ask { provider, model: Some("m1".into()), effort: Some("high".into()), prompt: "q".into(), resume: resume.map(str::to_string), tools: None, add_dirs: vec![] }
 }
 
 #[test]
@@ -71,7 +71,7 @@ fn builds_read_only_codex_invocations() {
     let tools = Ask { tools: Some(endpoint()), ..ask(Provider::Codex, None) };
     let cmd = command(&tools, std::path::Path::new("/tmp"));
     let with_tools: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-    assert!(with_tools.contains(&"mcp_servers.wispy={url=\"http://127.0.0.1:4711/mcp\", bearer_token_env_var=\"WISPY_MCP_TOKEN\", default_tools_approval_mode=\"approve\", required=true}".to_string()), "{with_tools:?}");
+    assert!(with_tools.contains(&"mcp_servers.wispy={url=\"http://127.0.0.1:4711/mcp\", bearer_token_env_var=\"WISPY_MCP_TOKEN\", default_tools_approval_mode=\"approve\", required=true, tool_timeout_sec=600}".to_string()), "{with_tools:?}");
     assert!(!with_tools.iter().any(|a| a.contains("s3cret")));
     assert!(cmd.get_envs().any(|(k, v)| k == "WISPY_MCP_TOKEN" && v == Some(std::ffi::OsStr::new("s3cret"))));
 }
@@ -243,7 +243,7 @@ fn asks_in_a_read_only_checkout_of_the_head_and_follows_up_in_the_same_session()
 #[test]
 fn names_the_checkouts_line_numbers_when_a_higher_pr_moved_the_selection() {
     let selection = Selection { path: "src/Order.php".into(), pr_label: "#2".into(), start_line: 10, end_line: 12, text: "x".into(), head_start: Some(14), head_end: Some(16) };
-    let context = Context { range_label: "acme/shop #2–#3".into(), titles: vec![], reviewer: None, authors: vec![], others: vec![], files: vec![], hidden: vec![] };
+    let context = Context { range_label: "acme/shop #2–#3".into(), titles: vec![], reviewer: None, authors: vec![], others: vec![], files: vec![], hidden: vec![], contexts: vec![] };
     assert!(first_prompt(&context, &[selection], "Why?").contains("lines of src/Order.php (in #2, lines 10–12; lines 14–16 in the checkout)"));
 }
 
@@ -257,6 +257,7 @@ fn tells_the_assistant_whether_the_reviewer_wrote_the_prs() {
         others: vec![],
         files: vec![],
         hidden: vec![],
+        contexts: vec![],
     };
     let own = first_prompt(&context(Some("jan"), &["Jan"]), &[], "Why?");
     assert!(own.contains("The reviewer is @jan, and every PR of the stack is theirs"), "{own}");

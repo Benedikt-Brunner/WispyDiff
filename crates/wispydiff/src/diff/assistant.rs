@@ -19,7 +19,8 @@ use gpui_kit::{
 };
 use wispy_core::assistant::{AskedLines, AssistantModel, AssistantEvent, CommentAction, CommentOutcome, Provider, Selection, Thread};
 use wispy_core::github::PullRequest;
-use wispy_core::service::NewThread;
+use wispy_core::context_repos::ContextState;
+use wispy_core::service::{ContextOverview, NewThread};
 
 use super::DiffViewer;
 use crate::backend::Backend;
@@ -66,6 +67,8 @@ pub(super) struct Pending {
     lines: Vec<Selection>,
     pub(super) text: String,
     comments: Vec<CommentOutcome>,
+    /// The other repository the assistant waits for, while it waits.
+    pub(super) waiting: Option<String>,
 }
 
 enum SignIn {
@@ -138,6 +141,10 @@ pub struct AssistantPanel {
     note: Option<String>,
     pub threads: Vec<Thread>,
     pub(super) pending: Option<Pending>,
+    /// The other repositories (`.wispy.toml`) at the head in view, and which head that is.
+    pub(super) context: Option<ContextOverview>,
+    context_for: Option<(String, usize)>,
+    _context: Option<Task<()>>,
     provider: Provider,
     model: String,
     effort: String,
@@ -371,6 +378,9 @@ impl AssistantPanel {
             note: None,
             threads: Vec::new(),
             pending: None,
+            context: None,
+            context_for: None,
+            _context: None,
             provider,
             model,
             effort,
@@ -499,7 +509,41 @@ impl AssistantPanel {
         } else if moved {
             self.follow_view(cx);
         }
+        if self.context_for.as_ref() != Some(&(self.stack_id.clone(), self.hi)) {
+            self.load_context(cx);
+        }
         cx.notify();
+    }
+
+    /// Reads which other repositories the head in view names (starting their downloads), and
+    /// reads it again once the downloads have ended.
+    fn load_context(&mut self, cx: &mut Context<Self>) {
+        let at = (self.stack_id.clone(), self.hi);
+        self.context_for = Some(at.clone());
+        if at.0.is_empty() {
+            return;
+        }
+        let backend = self.backend.clone();
+        let overview = backend.context_overview(at.0.clone(), at.1);
+        self._context = Some(cx.spawn(async move |this, cx| {
+            let show = |overview: ContextOverview, cx: &mut gpui_kit::AsyncApp| {
+                let downloading = overview.contexts.iter().any(|c| matches!(c.state, ContextState::Fetching | ContextState::Missing));
+                let current = this.update(cx, |this, cx| {
+                    if this.context_for.as_ref() == Some(&at) {
+                        this.context = Some(overview);
+                        cx.notify();
+                    }
+                    this.context_for.as_ref() == Some(&at)
+                });
+                current.unwrap_or(false) && downloading
+            };
+            let Ok(overview) = overview.await else { return };
+            if show(overview, cx) {
+                if let Ok(overview) = backend.wait_contexts(at.0.clone(), at.1).await {
+                    show(overview, cx);
+                }
+            }
+        }));
     }
 
     /// "Ask…" for a new conversation, "Follow up…" in one.
@@ -667,7 +711,7 @@ impl AssistantPanel {
     fn ask(&mut self, question: String, lines: Vec<AskedLines>, choice: (Provider, Option<String>, Option<String>), cx: &mut Context<Self>) {
         let thread_id = self.active.clone();
         let shown_lines = lines.iter().map(|(s, _)| s.clone()).collect();
-        self.pending = Some(Pending { thread_id: thread_id.clone(), question: question.clone(), lines: shown_lines, text: String::new(), comments: Vec::new() });
+        self.pending = Some(Pending { thread_id: thread_id.clone(), question: question.clone(), lines: shown_lines, text: String::new(), comments: Vec::new(), waiting: None });
         // Files hidden by the filter are named to the assistant but their diff is left out.
         // A follow-up goes on with the model and effort chosen now (the agent stays).
         let retune = thread_id.as_ref().map(|_| (choice.1.clone(), choice.2.clone()));
@@ -688,6 +732,7 @@ impl AssistantPanel {
                     match event {
                         AssistantEvent::Delta { text } => pending.text.push_str(&text),
                         AssistantEvent::Text { text } => pending.text = text,
+                        AssistantEvent::Context { name, waiting } => pending.waiting = waiting.then_some(name),
                         AssistantEvent::Comment { outcome } => {
                             // The assistant changed the drafts mid-answer: show them right away.
                             let ok = outcome.error.is_none();
@@ -721,6 +766,8 @@ impl AssistantPanel {
                 this.pending = None;
                 // A list read while the answer was streaming lacks it.
                 this.load_threads(cx);
+                // A download it waited for may have ended meanwhile.
+                this.load_context(cx);
                 this.follow_changed();
                 cx.notify();
             });
@@ -1127,6 +1174,9 @@ impl Render for AssistantPanel {
             } else {
                 crate::markdown::markdown("streaming", &pd.text, false, &opts)
             };
+            let waiting = pd.waiting.as_ref().map(|name| {
+                div().id("assistant-waiting").text_size(u(12.)).text_color(p.fg_muted).child(format!("Waiting for {name} to download…")).test_support()
+            });
             div()
                 .flex()
                 .flex_col()
@@ -1149,6 +1199,7 @@ impl Render for AssistantPanel {
                         .flex_col()
                         .gap(u(6.))
                         .child(answer)
+                        .children(waiting)
                         .when(!pd.comments.is_empty(), |d| d.child(self.comment_cards("pending", &pd.comments, &opts, cx))),
                 )
         });
@@ -1254,6 +1305,7 @@ impl Render for AssistantPanel {
                     .border_color(p.border)
                     .when(fresh && self.attached.is_empty(), |d| d.child(div().text_size(u(11.)).text_color(p.fg_muted).child(about)))
                     .when(!self.attached.is_empty(), |d| d.child(self.render_attached(cx)))
+                    .children(self.render_context(cx))
                     .child(self.render_composer(busy, cx)),
             );
         self.check_paths(cx);
@@ -1323,6 +1375,53 @@ impl AssistantPanel {
                     )
             }))
             .into_any_element()
+    }
+
+    /// The other repositories the assistant can read (`.wispy.toml`), a quiet line above the
+    /// question: each name, how far its download is, and in its tooltip which commit it's at;
+    /// problems with the file below.
+    fn render_context(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let overview = self.context.as_ref().filter(|o| !o.contexts.is_empty() || !o.problems.is_empty())?;
+        let p = palette(cx).clone();
+        let entries = overview.contexts.iter().enumerate().map(|(i, status)| {
+            let entry = &status.entry;
+            let (suffix, tip) = match &status.state {
+                ContextState::Ready { commit, .. } => (String::new(), format!("{} · {}", entry.label(), &commit[..commit.len().min(12)])),
+                ContextState::Fetching | ContextState::Missing => (" (downloading…)".to_string(), format!("{} · downloading", entry.label())),
+                ContextState::Failed { error } => (" (unavailable)".to_string(), format!("{} · {error}", entry.label())),
+            };
+            let tip = match &entry.description {
+                Some(d) => format!("{tip}\n{d}"),
+                None => tip,
+            };
+            div()
+                .id(SharedString::from(format!("assistant-context-{i}")))
+                .when(matches!(status.state, ContextState::Failed { .. }), |d| d.text_color(p.del_fg))
+                .child(format!("{}{suffix}", entry.name))
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                .test_support()
+        });
+        let mut names = div().flex().flex_wrap().gap(u(4.));
+        for (i, entry) in entries.enumerate() {
+            if i > 0 {
+                names = names.child(div().child("·"));
+            }
+            names = names.child(entry);
+        }
+        Some(
+            div()
+                .id("assistant-context")
+                .flex()
+                .flex_col()
+                .gap(u(2.))
+                .px(u(2.))
+                .text_size(u(11.))
+                .text_color(p.fg_muted)
+                .when(!overview.contexts.is_empty(), |d| d.child(div().flex().gap(u(4.)).child("Context:").child(names)))
+                .children(overview.problems.iter().map(|problem| div().text_color(p.del_fg).child(problem.clone())))
+                .test_support()
+                .into_any_element(),
+        )
     }
 
     /// The question box as one card: the text, then the agent / model / effort chip and send.

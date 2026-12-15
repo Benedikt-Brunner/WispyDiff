@@ -27,6 +27,6 @@ behaviour, performance budgets and milestones — read it before changing anythi
 - Sizes are CSS pixels at 100% zoom via `ui::u(px)` (rems): zoom scales the rem size, so the whole window scales. Colours come from `ui::palette(cx)` (themes in `theme.rs`).
 - git always runs through `wispy_core::git::Git` (isolated from the user's global git config).
 - Never touch the user's own working copies; the app only uses its blobless clones under the data dir.
-- Env overrides (tests only): `WISPY_DATA_DIR`, `WISPY_GITHUB_API`, `WISPY_GITHUB_TOKEN`, `WISPY_PREFETCH_INTERVAL`, `WISPY_CLAUDE_BIN` / `WISPY_CODEX_BIN` (+ `WISPY_FAKE_LOG`), `WISPY_OPENER` (browser opener). Debugging: `WISPY_DEBUG_TIMING` prints timing marks, `WISPY_SCRIPT` replays keystrokes/clicks inside the app (see `script.rs`).
+- Env overrides (tests only): `WISPY_DATA_DIR`, `WISPY_GITHUB_API`, `WISPY_GITHUB_TOKEN`, `WISPY_GITHUB_GIT_BASE` (where `.wispy.toml`'s GitHub repos are cloned from), `WISPY_PREFETCH_INTERVAL`, `WISPY_CLAUDE_BIN` / `WISPY_CODEX_BIN` (+ `WISPY_FAKE_LOG`), `WISPY_OPENER` (browser opener). Debugging: `WISPY_DEBUG_TIMING` prints timing marks, `WISPY_SCRIPT` replays keystrokes/clicks inside the app (see `script.rs`).
 - Tests never call the real Claude Code / Codex CLIs: `testing/fake-cli/{claude,codex}` speak their JSON event formats, call the app's review tools (MCP, `crates/wispy-core/src/mcp.rs`) at the URL in their args, and log how they were invoked and the tool calls.
 - git writes (repo setup, fetches) are serialized per repo in `RepoStore`; reads stay concurrent.

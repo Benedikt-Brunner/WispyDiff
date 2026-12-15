@@ -62,6 +62,15 @@ impl RepoStore {
         self.root.parent().unwrap_or(&self.root).join("worktrees").join(owner).join(repo)
     }
 
+    /// A directory next to the clones' (e.g. the other repositories' checkouts).
+    pub fn sibling_dir(&self, name: &str) -> PathBuf {
+        self.root.parent().unwrap_or(&self.root).join(name)
+    }
+
+    pub fn github_token(&self) -> Option<&str> {
+        self.github_token.as_deref()
+    }
+
     pub fn repo_dir(&self, owner: &str, repo: &str) -> PathBuf {
         self.root.join(owner).join(format!("{repo}.git"))
     }

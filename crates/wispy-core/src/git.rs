@@ -109,6 +109,14 @@ impl Git {
         Ok(self.command(args).env("GIT_NO_LAZY_FETCH", "1").stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?)
     }
 
+    /// Runs git in `dir` with extra environment variables (e.g. a separate `GIT_INDEX_FILE`).
+    pub fn run_in(&self, dir: &Path, args: &[&str], env: &[(&str, &std::ffi::OsStr)]) -> Result<Vec<u8>> {
+        let mut cmd = self.command(args);
+        cmd.current_dir(dir).envs(env.iter().map(|(k, v)| (*k, *v)));
+        let output = cmd.output()?;
+        Self::check(args, output.status.success(), output.stdout, &output.stderr)
+    }
+
     pub fn run_string(&self, args: &[&str]) -> Result<String> {
         let out = self.run(args)?;
         Ok(String::from_utf8_lossy(&out).trim().to_string())

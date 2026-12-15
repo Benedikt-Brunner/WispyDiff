@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use crate::anchors::{remap_line, Coverage};
 use crate::cache::Cache;
+use crate::context_repos::{ContextRepos, ContextStatus, REFRESH_AFTER};
 use crate::drafts::{now, Draft, DraftKind, DraftStatus};
 use crate::github::{ReviewThread, Side, Verdict};
 use crate::inbox::{group, InboxGroup};
@@ -39,7 +40,21 @@ pub struct PrService {
     viewer: Mutex<Option<String>>,
     /// Set by [`PrService::stop`]: background work ends at its next step.
     stopped: AtomicBool,
+    /// Checkouts of the other repositories `.wispy.toml` files name, for the assistant.
+    contexts: ContextRepos,
 }
+
+/// The other repositories the PRs in view name (`.wispy.toml`), as the assistant panel shows them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextOverview {
+    pub contexts: Vec<ContextStatus>,
+    /// What's wrong with the file, one sentence each.
+    pub problems: Vec<String>,
+}
+
+/// How long the panel waits for the other repositories' downloads at most.
+const CONTEXT_PANEL_WAIT: std::time::Duration = std::time::Duration::from_secs(900);
 
 /// A pending draft of a stack PR, with its anchor moved to the PR's current head
 /// (`None` when the lines changed since).
@@ -150,7 +165,15 @@ impl PrService {
     pub fn new(github: GitHubClient, store: RepoStore, cache: Cache, highlighter: Highlighter) -> Self {
         let cache = Arc::new(cache);
         let highlights = HighlightCache::new(3_000_000, Some(cache.clone()));
-        PrService { github, store, cache, highlighter, highlights, coverage: Mutex::new(HashMap::new()), viewer: Mutex::new(None), stopped: AtomicBool::new(false) }
+        let contexts = ContextRepos::new(store.sibling_dir("context"), store.github_token().map(str::to_string), crate::context_repos::GITHUB_BASE);
+        PrService { github, store, cache, highlighter, highlights, coverage: Mutex::new(HashMap::new()), viewer: Mutex::new(None), stopped: AtomicBool::new(false), contexts }
+    }
+
+    /// Clones GitHub repositories named in `.wispy.toml` from `base` instead of github.com
+    /// (tests: local repositories).
+    pub fn with_github_base(mut self, base: &str) -> Self {
+        self.contexts = ContextRepos::new(self.store.sibling_dir("context"), self.store.github_token().map(str::to_string), base);
+        self
     }
 
     /// Ends background work (prefetching, precomputing ranges) at its next step, for good: the
@@ -573,6 +596,8 @@ impl PrService {
         let stacks = self.tree_stacks(&tree, &pr)?;
         let mut snapshots = Vec::new();
         let (mut hydrated, mut threads) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        // The other repositories the inbox PRs' `.wispy.toml` name, fetched once all stacks are in.
+        let (mut context_heads, mut contexts) = (std::collections::HashSet::new(), Vec::new());
         for (stack, members) in stacks {
             // Stopped: the group isn't marked fetched, so the next launch prefetches it again.
             if self.stopped() {
@@ -594,6 +619,15 @@ impl PrService {
                     self.store.hydrate(&git, head)?;
                 }
             }
+            for (index, pr) in snapshot.stack.prs.iter().enumerate() {
+                if members.contains(&pr.number) && group.prs.iter().any(|g| g.number == pr.number) && context_heads.insert(snapshot.heads[index].clone()) {
+                    for entry in crate::wispy_config::read_or_problem(&git, &snapshot.heads[index]).contexts {
+                        if !contexts.contains(&entry) {
+                            contexts.push(entry);
+                        }
+                    }
+                }
+            }
             for index in 0..snapshot.len() {
                 let pr = snapshot.pr_ref(index);
                 if threads.insert(pr.number) {
@@ -602,6 +636,12 @@ impl PrService {
                 }
             }
             snapshots.push(snapshot);
+        }
+        // In the background: a first download can take minutes, and the stacks are ready without it.
+        for entry in &contexts {
+            if !self.stopped() {
+                self.contexts.start(entry, REFRESH_AFTER);
+            }
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         self.cache.put_app_value(&fetched_key(group), &now.into())?;
@@ -633,7 +673,61 @@ impl PrService {
             self.cache.evict(&pr, &heads)?;
             evicted += 1;
         }
+        // Cleanup only: its failure doesn't fail eviction.
+        if let Err(e) = self.retain_contexts() {
+            eprintln!("context cleanup: {e}");
+        }
         Ok(evicted)
+    }
+
+    /// Deletes the other repositories' checkouts that no cached stack's `.wispy.toml` names any
+    /// more. Nothing is deleted when a stack's config can't be read (Err).
+    fn retain_contexts(&self) -> Result<()> {
+        if !self.store.sibling_dir("context").exists() {
+            return Ok(());
+        }
+        let mut keep = Vec::new();
+        let mut read = std::collections::HashSet::new();
+        for key in self.cache.cached_prs()? {
+            let Ok(pr) = PrRef::parse(&key) else { continue };
+            let Some(snapshot) = self.cache.stack(&pr)? else { continue };
+            let git = self.git(&snapshot)?;
+            for head in &snapshot.heads {
+                if !read.insert((snapshot.repo_slug().to_string(), head.clone())) {
+                    continue;
+                }
+                keep.extend(crate::wispy_config::read(&git, head)?.contexts);
+            }
+        }
+        self.contexts.retain(&keep)?;
+        Ok(())
+    }
+
+    // ---------- other repositories (`.wispy.toml`) ----------
+
+    /// What `.wispy.toml` says at the head of stack PR `index`.
+    pub fn context_config(&self, snapshot: &StackSnapshot, index: usize) -> Result<crate::wispy_config::Config> {
+        let git = self.git(snapshot)?;
+        Ok(crate::wispy_config::read_or_problem(&git, &snapshot.heads[index]))
+    }
+
+    /// The other repositories named at the head of stack PR `hi` and how far their checkouts are;
+    /// starts downloading those that aren't checked out (or are due a check for new commits).
+    pub fn context_overview(&self, snapshot: &StackSnapshot, hi: usize) -> Result<ContextOverview> {
+        let config = self.context_config(snapshot, hi)?;
+        for entry in &config.contexts {
+            self.contexts.start(entry, REFRESH_AFTER);
+        }
+        let contexts = config.contexts.iter().map(|e| self.contexts.status(e)).collect();
+        Ok(ContextOverview { contexts, problems: config.problems })
+    }
+
+    /// Waits until every download [`PrService::context_overview`] started has ended. Blocking.
+    pub fn wait_contexts(&self, snapshot: &StackSnapshot, hi: usize) -> Result<ContextOverview> {
+        let config = self.context_config(snapshot, hi)?;
+        let stopped = || self.stopped();
+        let contexts = config.contexts.iter().map(|e| self.contexts.wait(e, CONTEXT_PANEL_WAIT, &stopped)).collect();
+        Ok(ContextOverview { contexts, problems: config.problems })
     }
 
     // ---------- code intelligence ----------
@@ -846,7 +940,7 @@ impl PrService {
         question: &str,
         on_event: impl FnMut(&crate::assistant::AssistantEvent) + Send,
     ) -> Result<crate::assistant::Thread> {
-        use crate::assistant::{byline, first_prompt, question_prompt, run, worktree, AssistantEvent, Ask, ChangedFile, Context, Message, Thread};
+        use crate::assistant::{byline, context_changes, first_prompt, question_prompt, run, seen_contexts, worktree, AssistantEvent, Ask, ChangedFile, Context, Message, Thread};
         let (lo, hi) = (lo.min(hi), hi.min(snapshot.len() - 1));
         let existing = match thread {
             Some(id) => Some(self.cache.assistant_thread(id)?.ok_or_else(|| crate::Error::Assistant("thread not found".into()))?),
@@ -857,6 +951,14 @@ impl PrService {
         self.store.hydrate(&git, head)?;
         let (owner, repo) = snapshot.repo_slug().split_once('/').unwrap_or((snapshot.repo_slug(), ""));
         let cwd = worktree(&git, &self.store.worktrees_dir(owner, repo), head)?;
+        // The other repositories: what's checked out is read as it is (and kept for the turn);
+        // the rest downloads meanwhile, and the assistant can wait for it.
+        let config = crate::wispy_config::read_or_problem(&git, head);
+        for entry in &config.contexts {
+            self.contexts.start(entry, REFRESH_AFTER);
+        }
+        let statuses: Vec<ContextStatus> = config.contexts.iter().map(|e| self.contexts.status(e)).collect();
+        let _leases: Vec<_> = statuses.iter().filter_map(|s| s.ready()).map(|(_, path)| self.contexts.lease(path)).collect();
 
         let (mut thread, context) = match existing {
             Some(thread) => (thread, None),
@@ -893,6 +995,7 @@ impl PrService {
                     others: others.collect(),
                     files,
                     hidden: new.hidden,
+                    contexts: Vec::new(),
                 };
                 let thread = Thread {
                     id: crate::drafts::new_id(),
@@ -908,16 +1011,20 @@ impl PrService {
                     created_at: now(),
                     unsent_context: None,
                     draft_refs: Vec::new(),
+                    contexts: Vec::new(),
                 };
                 (thread, Some(context))
             }
         };
         // Follow-ups resume the CLI session, which already has the context.
-        let context = context.or_else(|| thread.unsent_context.take());
+        let context = context.or_else(|| thread.unsent_context.take()).map(|c| Context { contexts: statuses.clone(), ..c });
         let selections: Vec<crate::assistant::Selection> = lines.iter().map(|(s, _)| s.clone()).collect();
         let prompt = match (&thread.session, &context) {
             (None, Some(context)) => first_prompt(context, &selections, question),
-            _ => question_prompt(&selections, question),
+            _ => {
+                let changes = context_changes(&thread.contexts, &statuses).unwrap_or_default();
+                format!("{changes}{}", question_prompt(&selections, question))
+            }
         };
         for anchor in lines.iter().filter_map(|(_, a)| a.clone()) {
             if !thread.asked_lines().any(|a| *a == anchor) {
@@ -930,7 +1037,15 @@ impl PrService {
         let forward = std::sync::Mutex::new(on_event);
         let emit = |event: &AssistantEvent| (forward.lock().unwrap_or_else(|p| p.into_inner()))(event);
         let on_outcome = |outcome: &crate::assistant::CommentOutcome| emit(&AssistantEvent::Comment { outcome: outcome.clone() });
-        let tools = crate::review_tools::ReviewTools::new(self, snapshot, (lo, hi), &cwd, std::mem::take(&mut thread.draft_refs), &on_outcome);
+        let on_waiting = |name: &str, waiting: bool| emit(&AssistantEvent::Context { name: name.to_string(), waiting });
+        let tools = crate::review_tools::ReviewTools::new(self, snapshot, (lo, hi), &cwd, std::mem::take(&mut thread.draft_refs), &on_outcome)
+            .with_contexts(crate::review_tools::Contexts {
+                repos: self.contexts.clone(),
+                entries: config.contexts.clone(),
+                on_waiting: &on_waiting,
+                leases: Default::default(),
+                waited: Default::default(),
+            });
         let mut session = None;
         let result = std::thread::scope(|scope| {
             let server = crate::mcp::serve(scope, &tools)?;
@@ -941,14 +1056,24 @@ impl PrService {
                 prompt,
                 resume: thread.session.clone(),
                 tools: Some(server.endpoint().clone()),
+                add_dirs: statuses.iter().filter_map(|s| s.ready()).map(|(_, path)| path.to_path_buf()).collect(),
             };
-            run(&ask, &cwd, |event| {
+            let result = run(&ask, &cwd, |event| {
                 if let AssistantEvent::Session { id } = event {
                     session = Some(id.clone());
                 }
                 emit(event);
-            })
+            });
+            tools.finish_turn();
+            result
         });
+        // What the assistant now knows of the other repositories (once it was told anything).
+        let mut seen = seen_contexts(&statuses);
+        for (name, commit) in tools.waited() {
+            if let Some(s) = seen.iter_mut().find(|s| s.name == name) {
+                s.commit = Some(commit);
+            }
+        }
         // Changes stand even when the turn fails afterwards.
         let (refs, comments) = tools.finish();
         thread.draft_refs = refs;
@@ -958,6 +1083,9 @@ impl PrService {
                 Ok(_) => thread.session = session,
                 Err(_) => thread.unsent_context = context,
             }
+        }
+        if result.is_ok() {
+            thread.contexts = seen;
         }
         let (text, error) = match result {
             Ok(text) => (text, false),

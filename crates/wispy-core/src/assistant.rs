@@ -53,10 +53,17 @@ pub struct Ask {
     /// The review tools' MCP server for this turn (see [`crate::mcp`]).
     #[serde(skip)]
     pub tools: Option<crate::mcp::Endpoint>,
+    /// Checkouts of other repositories it may read too (see [`crate::context_repos`]).
+    #[serde(skip)]
+    pub add_dirs: Vec<PathBuf>,
 }
 
 /// The variable that hands Codex the tools' token (it reads bearer tokens from the environment).
 const TOOLS_TOKEN_VAR: &str = "WISPY_MCP_TOKEN";
+
+/// How long one review tool call may take: `wait_for_context` waits up to five minutes for a
+/// repository's first download (the CLIs give up on tool calls much sooner by default).
+pub const TOOL_TIMEOUT_SECS: u64 = 600;
 
 /// The CLI invocation for `ask`, restricted to reading files (the review tools change only
 /// the app's local drafts; the user's own MCP servers stay available). The prompt goes on stdin.
@@ -75,7 +82,10 @@ pub fn command(ask: &Ask, cwd: &Path) -> Command {
                 let config = serde_json::json!({ "mcpServers": { crate::mcp::SERVER_NAME: {
                     "type": "http", "url": tools.url, "headers": { "Authorization": format!("Bearer {}", tools.token) },
                 } } });
-                cmd.args(["--mcp-config", &config.to_string()]);
+                cmd.args(["--mcp-config", &config.to_string()]).env("MCP_TOOL_TIMEOUT", (TOOL_TIMEOUT_SECS * 1000).to_string());
+            }
+            for dir in &ask.add_dirs {
+                cmd.arg("--add-dir").arg(dir);
             }
             if let Some(model) = &ask.model {
                 cmd.args(["--model", model]);
@@ -97,7 +107,7 @@ pub fn command(ask: &Ask, cwd: &Path) -> Command {
                 // exec never asks for approval, so the tools are approved up front; required: no
                 // silent turn without them.
                 let server = format!(
-                    "mcp_servers.{}={{url=\"{}\", bearer_token_env_var=\"{TOOLS_TOKEN_VAR}\", default_tools_approval_mode=\"approve\", required=true}}",
+                    "mcp_servers.{}={{url=\"{}\", bearer_token_env_var=\"{TOOLS_TOKEN_VAR}\", default_tools_approval_mode=\"approve\", required=true, tool_timeout_sec={TOOL_TIMEOUT_SECS}}}",
                     crate::mcp::SERVER_NAME,
                     tools.url
                 );
@@ -126,7 +136,7 @@ mod cli_resolution_tests {
     fn shell_codex_wins_over_existing_desktop_installation() {
         if std::env::var_os("WISPY_RESOLUTION_CHILD").is_some() {
             let ask = Ask { provider: Provider::Codex, model: None, effort: None,
-                prompt: String::new(), resume: None, tools: None };
+                prompt: String::new(), resume: None, tools: None, add_dirs: Vec::new() };
             let cwd = std::env::temp_dir();
             for mut cmd in [command(&ask, &cwd), sign_in_command(Provider::Codex)] {
                 let output = cmd.output().unwrap();
@@ -168,6 +178,8 @@ pub enum AssistantEvent {
     Error { message: String },
     /// The assistant added, changed or deleted a draft (or failed to): drafts changed.
     Comment { outcome: CommentOutcome },
+    /// The assistant waits for another repository's checkout (`waiting`), or stopped waiting.
+    Context { name: String, waiting: bool },
 }
 
 /// Events in one line of the CLI's JSON output.
@@ -246,7 +258,7 @@ pub fn run(ask: &Ask, cwd: &Path, mut on_event: impl FnMut(&AssistantEvent)) -> 
                 AssistantEvent::Delta { text } => answer.push_str(text),
                 AssistantEvent::Text { text } => answer = text.clone(),
                 AssistantEvent::Error { message } => failed = Some(message.clone()),
-                AssistantEvent::Session { .. } | AssistantEvent::Comment { .. } => {}
+                AssistantEvent::Session { .. } | AssistantEvent::Comment { .. } | AssistantEvent::Context { .. } => {}
             }
             on_event(&event);
         }
@@ -358,6 +370,9 @@ pub struct Context {
     /// Paths hidden by the reviewer's file filter (left out of `files`).
     #[serde(default)]
     pub hidden: Vec<String>,
+    /// Other repositories `.wispy.toml` names, and how far their checkouts are.
+    #[serde(default)]
+    pub contexts: Vec<crate::context_repos::ContextStatus>,
 }
 
 /// A changed file as the first prompt lists it.
@@ -512,6 +527,10 @@ pub fn first_prompt(context: &Context, lines: &[Selection], question: &str) -> S
             prompt.push_str(&format!("- {path}\n"));
         }
     }
+    if !context.contexts.is_empty() {
+        prompt.push('\n');
+        prompt.push_str(&context_block(&context.contexts));
+    }
     // Only the list: the CLI looks at the diffs the question needs, so the rest don't crowd its context.
     prompt.push_str(
         "\nThe files changed in the range are listed below, without their changes; files not listed are unchanged. \
@@ -530,6 +549,81 @@ pub fn first_prompt(context: &Context, lines: &[Selection], question: &str) -> S
         prompt.push_str(&question_prompt(lines, question));
     }
     prompt
+}
+
+/// The other repositories (`.wispy.toml`) as the prompt lists them: where each is checked out, or
+/// how to wait for it.
+pub fn context_block(contexts: &[crate::context_repos::ContextStatus]) -> String {
+    let mut text = String::from(
+        "Other repositories this one builds on are checked out read-only for you. They aren't part of the review: read \
+         them when a question depends on how their code behaves (what a framework method this code calls does, how a \
+         base class or event works), instead of guessing, and leave them alone otherwise. Cite their files by absolute path.\n",
+    );
+    for status in contexts {
+        text.push_str(&context_line(status));
+    }
+    text
+}
+
+fn context_line(status: &crate::context_repos::ContextStatus) -> String {
+    use crate::context_repos::ContextState;
+    let entry = &status.entry;
+    let what = match &entry.description {
+        Some(description) => format!(" {description}"),
+        None => String::new(),
+    };
+    let paths = match entry.paths.is_empty() {
+        true => String::new(),
+        false => format!(" (only {})", entry.paths.join(", ")),
+    };
+    match &status.state {
+        ContextState::Ready { commit, path } => format!(
+            "- `{}`: {} at commit {}{paths}, in `{}`.{what}\n",
+            entry.name,
+            entry.label(),
+            &commit[..commit.len().min(12)],
+            path.display()
+        ),
+        ContextState::Fetching | ContextState::Missing => format!(
+            "- `{}`: {}{paths}, still being downloaded. If you need it, call `wait_for_context` with name `{}` first: it \
+             returns its path once it's there.{what}\n",
+            entry.name,
+            entry.label(),
+            entry.name
+        ),
+        ContextState::Failed { error } => format!("- `{}`: {}, unavailable ({error}).{what}\n", entry.name, entry.label()),
+    }
+}
+
+/// What a conversation's assistant was last told about one other repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeenContext {
+    pub name: String,
+    /// The commit it was told of; `None`: not available then.
+    pub commit: Option<String>,
+}
+
+/// What the assistant knows of `contexts` once told of them.
+pub fn seen_contexts(contexts: &[crate::context_repos::ContextStatus]) -> Vec<SeenContext> {
+    contexts.iter().map(|s| SeenContext { name: s.entry.name.clone(), commit: s.ready().map(|(c, _)| c.to_string()) }).collect()
+}
+
+/// A note for a follow-up when the other repositories changed since the assistant was last told
+/// of them (a checkout moved on, a download finished, the PRs' `.wispy.toml` changed).
+pub fn context_changes(seen: &[SeenContext], contexts: &[crate::context_repos::ContextStatus]) -> Option<String> {
+    if seen_contexts(contexts) == seen {
+        return None;
+    }
+    if contexts.is_empty() {
+        return Some("(The other repositories you were told about aren't available any more.)\n\n".into());
+    }
+    let mut text = String::from("(The other repositories changed since your last turn; they're now:\n");
+    for status in contexts {
+        text.push_str(&context_line(status));
+    }
+    text.push_str(")\n\n");
+    Some(text)
 }
 
 /// Who wrote a PR, as the prompt's PR lines say it.
@@ -726,6 +820,9 @@ pub struct Thread {
     /// The drafts the assistant was shown, by ref (it edits and deletes them by ref).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub draft_refs: Vec<DraftRef>,
+    /// What its assistant was last told about the other repositories (`.wispy.toml`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contexts: Vec<SeenContext>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

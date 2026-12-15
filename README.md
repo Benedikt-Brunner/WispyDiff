@@ -54,6 +54,32 @@ its `/usr/bin/wispydiff` and launcher entry take precedence over the auto-update
 WispyDiff keeps its own blobless clones under `~/Library/Application Support/WispyDiff` (macOS)
 or `~/.local/share/WispyDiff` (Linux) and never touches your working copies.
 
+### Other repositories for the assistant
+
+When a repository builds on code that isn't in it (say, plugins for a framework), commit a
+`.wispy.toml` at its root and the assistant gets read-only checkouts of those repositories next to
+the review, for everyone who reviews it with WispyDiff:
+
+```toml
+version = 1
+
+[[context]]
+name = "shopware-6.7"
+repo = "shopware/shopware"   # GitHub (private works too), or url = "https://…" for a public repo elsewhere
+ref = "6.7.x"                # branch, tag or commit; leave out for the default branch
+description = "The Shopware platform the plugins run on"
+paths = ["src/Core"]         # optional: only check out these folders
+
+[[context]]
+name = "shopware-6.6"
+repo = "shopware/shopware"
+ref = "6.6.x"
+```
+
+Each one is downloaded once (depth 1, only the files it checks out) and shared by every PR that
+names it; branches are checked for new commits at most hourly. The assistant panel lists them above
+the question box.
+
 ## Development
 
 ```sh
