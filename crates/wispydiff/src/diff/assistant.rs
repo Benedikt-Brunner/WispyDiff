@@ -27,7 +27,7 @@ use crate::logic::file_refs::CodeRef;
 use crate::markdown::{CodeRefs, RenderOptions};
 use crate::session::Session;
 use crate::settings;
-use crate::ui::{button, link_button, palette, u};
+use crate::ui::{button, icon_button, link_button, palette, u};
 
 gpui_kit::actions!(assistant, [CloseAssistant]);
 
@@ -1200,13 +1200,13 @@ impl Render for AssistantPanel {
                 div()
                     .flex()
                     .items_center()
-                    .gap(u(8.))
+                    .gap(u(4.))
                     .p(u(8.))
                     .border_b_1()
                     .border_color(p.border)
                     .child(div().flex_1().min_w(px(0.)).child(self.dropdown("assistant-threads", thread_label, thread_options, true, cx)))
                     .when(!fresh, |d| {
-                        d.child(link_button("new", cx).id("assistant-new").on_click(cx.listener(|this, _, window, cx| {
+                        d.child(icon_button("assistant-new", "plus", "New thread", cx).on_click(cx.listener(|this, _, window, cx| {
                             this.resume = false;
                             this.show_thread(None, cx);
                             this.update_placeholder(window, cx);
@@ -1214,13 +1214,16 @@ impl Render for AssistantPanel {
                         })).test_support())
                     })
                     .child(
-                        link_button(if detached { "dock" } else { "pop out" }, cx)
-                            .id(if detached { "assistant-dock" } else { "assistant-detach" })
-                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(if detached { AssistantPanelEvent::Dock } else { AssistantPanelEvent::Detach })))
-                            .test_support(),
+                        if detached {
+                            icon_button("assistant-dock", "panel-right", "Dock", cx)
+                        } else {
+                            icon_button("assistant-detach", "picture-in-picture-2", "Pop out", cx)
+                        }
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(if detached { AssistantPanelEvent::Dock } else { AssistantPanelEvent::Detach })))
+                        .test_support(),
                     )
-                    .when_some(delete_id, |d, id| d.child(link_button("delete", cx).id("assistant-delete").on_click(cx.listener(move |this, _, _, cx| this.delete(id.clone(), cx)))))
-                    .when(!detached, |d| d.child(link_button("close", cx).id("assistant-close").on_click(cx.listener(|_, _, _, cx| cx.emit(AssistantPanelEvent::Close))))),
+                    .when_some(delete_id, |d, id| d.child(icon_button("assistant-delete", "trash", "Delete thread", cx).on_click(cx.listener(move |this, _, _, cx| this.delete(id.clone(), cx))).test_support()))
+                    .when(!detached, |d| d.child(icon_button("assistant-close", "close", "Close", cx).on_click(cx.listener(|_, _, _, cx| cx.emit(AssistantPanelEvent::Close))))),
             )
             .child(
                 div().relative().flex_1().min_h(px(0.)).flex().flex_col().child(

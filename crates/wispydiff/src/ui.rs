@@ -260,6 +260,31 @@ pub fn link_button(label: impl Into<SharedString>, cx: &App) -> Div {
     div().text_size(u(12.)).text_color(p.accent).cursor_pointer().child(label.into())
 }
 
+/// A small icon-only button: a Lucide icon (`icons/<name>.svg`), muted until hovered, its `label`
+/// as tooltip and accessible name (add `.on_click()`).
+pub fn icon_button(id: &'static str, icon: &'static str, label: &'static str, cx: &App) -> gpui_kit::Stateful<Div> {
+    let p = palette(cx);
+    let group = SharedString::from(format!("{id}-group"));
+    div()
+        .id(id)
+        .group(group.clone())
+        .role(gpui_kit::Role::Button)
+        .aria_label(label)
+        .flex_none()
+        .p(u(4.))
+        .rounded(u(4.))
+        .cursor_pointer()
+        .hover(|d| d.bg(p.selection.opacity(0.5)))
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx))
+        .child(
+            svg()
+                .path(SharedString::from(format!("icons/{icon}.svg")))
+                .size(u(14.))
+                .text_color(p.fg_muted)
+                .group_hover(group, |s| s.text_color(p.fg)),
+        )
+}
+
 /// A bordered button; `primary` fills it with the accent colour.
 pub fn button(label: impl Into<SharedString>, primary: bool, cx: &App) -> Div {
     let p = palette(cx);
@@ -346,7 +371,10 @@ pub fn panel(width: f32, cx: &App) -> gpui_kit::Stateful<Div> {
 
 // ---------- assets ----------
 
-/// The app's own assets (the logo) plus gpui-kit's icons.
+// Lucide icons gpui-kit doesn't embed by default (its `default-icons.txt`): unlisted ones load as nothing.
+gpui_kit::assets::icon_assets!(ExtraIcons, [PictureInPicture2, StepBack, StepForward, Trash, X]);
+
+/// The app's own assets (the logo), the extra Lucide icons, plus gpui-kit's icons.
 pub struct Assets;
 
 impl AssetSource for Assets {
@@ -360,12 +388,19 @@ impl AssetSource for Assets {
             "wispy/tree.svg" => Some(Cow::Borrowed(include_bytes!("../../../assets/ui/tree.svg"))),
             "wispy/filter.svg" => Some(Cow::Borrowed(include_bytes!("../../../assets/ui/filter.svg"))),
             "wispy/reload.svg" => Some(Cow::Borrowed(include_bytes!("../../../assets/ui/reload.svg"))),
-            _ => return gpui_kit::assets::Assets.load(path),
+            _ => match ExtraIcons.load(path)? {
+                Some(bytes) => Some(bytes),
+                None => return gpui_kit::assets::Assets.load(path),
+            },
         })
     }
 
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
-        gpui_kit::assets::Assets.list(path)
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(ExtraIcons.list(path)?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
     }
 }
 
@@ -458,5 +493,19 @@ pub fn load_images(backend: &std::sync::Arc<crate::backend::Backend>, cx: &mut A
             let _ = cx.update(|cx| cx.refresh_windows());
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // gpui-kit embeds only some Lucide icons; any other path loads as nothing and draws blank.
+    #[test]
+    fn every_icon_the_app_draws_loads() {
+        for icon in ["close", "panel-right", "pause", "picture-in-picture-2", "play", "plus", "step-back", "step-forward", "trash", "x"] {
+            let path = format!("icons/{icon}.svg");
+            assert!(Assets.load(&path).unwrap().is_some(), "{path} is not embedded");
+        }
     }
 }
