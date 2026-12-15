@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, AnyElement, App, ClickEvent, Context, Hsla, MouseButton, Pixels, SharedString, Window};
+use gpui_kit::{div, px, AnyElement, App, ClickEvent, Context, ElementId, Hsla, MouseButton, Pixels, SharedString, TestSupportExt, WeakEntity, Window};
 use wispy_core::blame::Blame;
 
 use super::{u_px, DiffViewer, ToggleBlame};
@@ -81,78 +81,98 @@ impl DiffViewer {
     /// The first line of each run of one commit names it; `previous` is the line on that side in
     /// the row above, if that row shows one.
     pub fn blame_cell(&mut self, file: usize, new_side: bool, line: Option<u32>, previous: Option<u32>, row_index: u32, cx: &mut Context<Self>) -> AnyElement {
-        let p = palette(cx).clone();
-        let width = u(BLAME_WIDTH);
-        let id = ("blame", row_index as usize * 2 + new_side as usize);
-        let cell = || div().id(id).w(width).flex_none().h_full().flex().items_center().overflow_hidden().bg(blend(p.bg, p.fg, 0.03)).border_r_1().border_color(p.border);
-        let Some(line) = line else { return cell().into_any_element() };
-        let state = match self.blame_of(file, new_side, cx) {
+        let id = ElementId::from(("blame", row_index as usize * 2 + new_side as usize));
+        let state = line.map(|_| self.blame_of(file, new_side, cx).shown());
+        render_blame_cell(id, state.as_ref(), line, previous, cx.entity().downgrade(), cx)
+    }
+}
+
+impl BlameState {
+    /// The blame, or `Err` while loading (`None`) or after failing (why).
+    pub fn shown(&self) -> Result<Arc<Blame>, Option<SharedString>> {
+        match self {
             BlameState::Ready(blame) => Ok(blame.clone()),
             BlameState::Loading => Err(None),
             BlameState::Failed(err) => Err(Some(err.clone())),
-        };
-        let first_shown = previous.is_none();
-        let blame = match state {
-            Ok(blame) => blame,
-            Err(failure) => {
-                let label = match &failure {
-                    None => "blaming…",
-                    Some(_) => "no blame",
-                };
-                return cell()
-                    .px(u(8.))
-                    .text_size(u(11.))
-                    .text_color(p.fg_muted)
-                    .font_family(crate::ui::sans_family(cx))
-                    .when(first_shown, |d| d.child(label))
-                    .when_some(failure, |d, err| d.tooltip(tooltip(format!("Blame unavailable: {err}"))))
-                    .into_any_element();
-            }
-        };
-        let Some((chunk, commit)) = blame.at(line) else { return cell().into_any_element() };
-        let starts = previous.is_none_or(|prev| blame.at(prev).is_none_or(|(c, _)| c.start != chunk.start));
-        let sha = commit.sha.clone();
-        let short: String = sha.chars().take(8).collect();
-        let date = chrono::DateTime::from_timestamp(commit.time, 0)
-            .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
-            .unwrap_or_default();
-        let title = format!(
-            "{short} · {} · {}\n{}\n\nClick to open it on GitHub (the PR it was merged through, if any)",
-            commit.author,
-            crate::logic::time::exact_local(commit.time),
-            commit.summary
-        );
-        let age = age_color(&blame, commit.time, &p);
-        let muted = p.fg_muted;
-        cell()
-            .cursor_pointer()
-            .hover(|d| d.bg(blend(p.bg, p.accent, 0.12)))
-            .when(starts && previous.is_some(), |d| d.border_t_1())
-            .tooltip(tooltip(title))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                this.open_blamed(sha.clone(), cx);
-            }))
-            .child(div().w(u(3.)).flex_none().h_full().bg(age))
-            .when(starts, |d| {
-                d.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .gap(u(6.))
-                        .px(u(6.))
-                        .text_size(u(11.))
-                        .font_family(crate::ui::sans_family(cx))
-                        .whitespace_nowrap()
-                        .child(div().flex_none().max_w(u(80.)).overflow_hidden().text_ellipsis().text_color(muted).child(commit.author.clone()))
-                        .child(div().flex_1().min_w(px(0.)).overflow_hidden().text_ellipsis().child(commit.summary.clone()))
-                        .child(div().flex_none().text_color(muted).child(date)),
-                )
-            })
-            .into_any_element()
+        }
     }
+}
+
+/// A blame cell (see `DiffViewer::blame_cell`): empty without a `line` (or `state`); a click opens
+/// the blamed commit through `viewer`.
+pub fn render_blame_cell(
+    id: ElementId,
+    state: Option<&Result<Arc<Blame>, Option<SharedString>>>,
+    line: Option<u32>,
+    previous: Option<u32>,
+    viewer: WeakEntity<DiffViewer>,
+    cx: &App,
+) -> AnyElement {
+    let p = palette(cx).clone();
+    let width = u(BLAME_WIDTH);
+    let cell = || div().id(id.clone()).w(width).flex_none().h_full().flex().items_center().overflow_hidden().bg(blend(p.bg, p.fg, 0.03)).border_r_1().border_color(p.border);
+    let (Some(line), Some(state)) = (line, state) else { return cell().test_support().into_any_element() };
+    let first_shown = previous.is_none();
+    let blame = match state {
+        Ok(blame) => blame.clone(),
+        Err(failure) => {
+            let label = match failure {
+                None => "blaming…",
+                Some(_) => "no blame",
+            };
+            return cell()
+                .px(u(8.))
+                .text_size(u(11.))
+                .text_color(p.fg_muted)
+                .font_family(crate::ui::sans_family(cx))
+                .when(first_shown, |d| d.child(label))
+                .when_some(failure.clone(), |d, err| d.tooltip(tooltip(format!("Blame unavailable: {err}"))))
+                .test_support().into_any_element();
+        }
+    };
+    let Some((chunk, commit)) = blame.at(line) else { return cell().test_support().into_any_element() };
+    let starts = previous.is_none_or(|prev| blame.at(prev).is_none_or(|(c, _)| c.start != chunk.start));
+    let sha = commit.sha.clone();
+    let short: String = sha.chars().take(8).collect();
+    let date = chrono::DateTime::from_timestamp(commit.time, 0)
+        .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+    let title = format!(
+        "{short} · {} · {}\n{}\n\nClick to open it on GitHub (the PR it was merged through, if any)",
+        commit.author,
+        crate::logic::time::exact_local(commit.time),
+        commit.summary
+    );
+    let age = age_color(&blame, commit.time, &p);
+    let muted = p.fg_muted;
+    cell()
+        .cursor_pointer()
+        .hover(|d| d.bg(blend(p.bg, p.accent, 0.12)))
+        .when(starts && previous.is_some(), |d| d.border_t_1())
+        .tooltip(tooltip(title))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            let _ = viewer.update(cx, |this, cx| this.open_blamed(sha.clone(), cx));
+        })
+        .child(div().w(u(3.)).flex_none().h_full().bg(age))
+        .when(starts, |d| {
+            d.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .gap(u(6.))
+                    .px(u(6.))
+                    .text_size(u(11.))
+                    .font_family(crate::ui::sans_family(cx))
+                    .whitespace_nowrap()
+                    .child(div().flex_none().max_w(u(80.)).overflow_hidden().text_ellipsis().text_color(muted).child(commit.author.clone()))
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().text_ellipsis().child(commit.summary.clone()))
+                    .child(div().flex_none().text_color(muted).child(date)),
+            )
+        })
+        .test_support().into_any_element()
 }
 
 /// The age stripe: the file's newest commit in the accent colour, fading to nothing for its oldest.
