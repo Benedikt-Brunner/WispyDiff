@@ -124,7 +124,7 @@ impl DiffViewer {
 }
 
 impl AssistantPanel {
-    fn planner(&self) -> Option<&Thread> {
+    pub(super) fn planner(&self) -> Option<&Thread> {
         self.threads.iter().find(|t| t.walkthrough == Some(WalkthroughRole::Planner))
     }
 
@@ -177,42 +177,27 @@ impl AssistantPanel {
         self.prepare_next(cx);
     }
 
+    pub(super) fn prepare_ahead(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.planner().is_some_and(|p| index < p.block_ids.len()) || !self.unstarted(index) { return; }
+        let queue = &mut self.walk.as_mut().unwrap().queue;
+        queue.retain(|i| *i != index);
+        queue.push_front(index);
+        self.prepare_next(cx);
+    }
+
+    pub(super) fn prepared(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.walk.as_mut().unwrap().preparing.remove(&index);
+        self.prepare_next(cx);
+    }
+
     // Reserve room for a foreground question while the rest of the plan is being prepared.
     fn prepare_next(&mut self, cx: &mut Context<Self>) {
         cx.notify();
         while self.walk.as_ref().unwrap().preparing.len() < 2 {
             let Some(index) = self.walk.as_mut().unwrap().queue.pop_front() else { return };
-            let Some(plan) = self.planner().and_then(|t| t.plan.clone()) else { return };
             self.walk.as_mut().unwrap().preparing.insert(index);
-            let role = WalkthroughRole::Block { plan, index };
-            let config = NewThread {
-                provider: self.provider,
-                model: (!self.model.is_empty()).then(|| self.model.clone()),
-                effort: (!self.effort.is_empty()).then(|| self.effort.clone()),
-                hidden: Vec::new(),
-            };
-            let (tx, mut rx) = mpsc::unbounded();
-            let task = self.backend.ask_assistant(self.stack_id.clone(), self.lo, self.hi, None, Some(config), None,
-                Vec::new(), "Review this block.".into(), Some(role), move |event| {
-                    if matches!(event, AssistantEvent::Comment { .. }) { let _ = tx.unbounded_send(()); }
-                });
-            cx.spawn(async move |this, cx| {
-                while rx.next().await.is_some() {
-                    let _ = this.update(cx, |_, cx| cx.emit(AssistantPanelEvent::DraftsChanged));
-                }
-                let result = task.await;
-                let _ = this.update(cx, |this, cx| {
-                    this.walk.as_mut().unwrap().preparing.remove(&index);
-                    match result {
-                        Ok(thread) => {
-                            if !thread.agent_messages.is_empty() { this.sync_mail(cx); }
-                            this.threads.push(thread);
-                        }
-                        Err(error) => this.note = Some(format!("Block {}: {error}", index + 1)),
-                    }
-                    this.prepare_next(cx);
-                });
-            }).detach();
+            let choice = (self.provider, (!self.model.is_empty()).then(|| self.model.clone()), (!self.effort.is_empty()).then(|| self.effort.clone()));
+            self.ask("Review this block.".into(), Vec::new(), choice, Some(index), cx);
         }
     }
 
@@ -252,7 +237,7 @@ impl AssistantPanel {
 
     fn begin_review(&mut self, question: &str, cx: &mut Context<Self>) {
         let (provider, model, effort) = self.choice();
-        self.ask(question.into(), Vec::new(), (provider, (!model.is_empty()).then_some(model), (!effort.is_empty()).then_some(effort)), cx);
+        self.ask(question.into(), Vec::new(), (provider, (!model.is_empty()).then_some(model), (!effort.is_empty()).then_some(effort)), None, cx);
     }
 
     pub(super) fn in_block(&self) -> bool {
@@ -287,7 +272,7 @@ impl AssistantPanel {
 
     fn walk_block(&mut self, index: usize, start: bool, cx: &mut Context<Self>) {
         let walk = self.walk.as_mut().unwrap();
-        if self.pending.is_some() || walk.loading || walk.preparing.contains(&index) { return; }
+        if self.pending.is_some() || walk.loading { return; }
         walk.queue.retain(|i| *i != index);
         let Some(planner) = self.planner() else { return };
         let Some(plan) = &planner.plan else { return };
@@ -306,6 +291,7 @@ impl AssistantPanel {
         self.pending = walk.background.remove(&block_id);
         self.show_thread(id, cx);
         if self.active.is_none() && self.pending.is_none() { self.begin_review("Review this block.", cx); }
+        if start { self.prepare_ahead(index + 1, cx); }
     }
 
     pub(super) fn finish_block(&mut self, skip: bool, advance: bool, cx: &mut Context<Self>) {
@@ -325,7 +311,7 @@ impl AssistantPanel {
             !walk.reviewed.contains(&ids[*i]) && !walk.skipped.contains(&ids[*i])
         });
         match next {
-            Some(i) if !walk.preparing.contains(&i) => self.walk_block(i, true, cx),
+            Some(i) => self.walk_block(i, true, cx),
             _ => self.walk_overview(cx),
         }
     }
@@ -383,8 +369,11 @@ impl AssistantPanel {
                         .child(button("Apply", true, cx).id("apply-plan").on_click(cx.listener(|this, _, _, cx| this.decide_change(true, cx))).test_support())
                         .child(button("Dismiss", false, cx).id("dismiss-plan").on_click(cx.listener(|this, _, _, cx| this.decide_change(false, cx))).test_support())))
             })
-            .when(!walk.preparing.is_empty(), |d| d.child(div().text_color(p.fg_muted).child(format!("Preparing {} blocks…", walk.preparing.len() + walk.queue.len()))))
-            .when(self.pending.is_none() && !self.planner_busy() && (0..count).any(|i| self.unstarted(i)), |d| {
+            .when(!walk.preparing.is_empty(), |d| {
+                let n = walk.preparing.len() + walk.queue.len();
+                d.child(div().text_color(p.fg_muted).child(if n == 1 { "Preparing 1 block…".into() } else { format!("Preparing {n} blocks…") }))
+            })
+            .when(self.pending.is_none() && !walk.loading && walk.queue.is_empty() && (0..count).any(|i| self.unstarted(i)), |d| {
                 d.child(button("Prepare all", false, cx).id("walkthrough-prepare").on_click(cx.listener(|this, _, _, cx| this.prepare_all(cx))).test_support())
             }).into_any_element()
     }
@@ -403,7 +392,7 @@ impl AssistantPanel {
         div().id(SharedString::from(format!("walkthrough-block-{i}"))).w_full().h(u(62.)).px(u(8.)).flex().flex_col().justify_center().gap(u(4.))
             .border_t_1().border_color(p.border)
             .when(i == walk.selected, |d| d.bg(p.selection))
-            .when(self.pending.is_none() && !preparing, |d| d.cursor_pointer().hover(|d| d.bg(p.bg_elevated)).on_click(cx.listener(move |this, _, _, cx| this.walk_block(i, true, cx))))
+            .when(self.pending.is_none(), |d| d.cursor_pointer().hover(|d| d.bg(p.bg_elevated)).on_click(cx.listener(move |this, _, _, cx| this.walk_block(i, true, cx))))
             .child(div().flex().items_center().gap(u(6.))
                 .child(div().text_color(p.accent).child(mark))
                 .child(div().flex_1().min_w(px(0.)).text_ellipsis().font_weight(FontWeight::SEMIBOLD).child(format!("{}. {}", i + 1, preview(&block.title))))

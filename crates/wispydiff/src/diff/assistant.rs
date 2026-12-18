@@ -814,14 +814,24 @@ impl AssistantPanel {
         let choice = (provider, (!model.is_empty()).then_some(model), (!effort.is_empty()).then_some(effort));
         self.picker_open = false;
         let lines = std::mem::take(&mut self.attached);
-        self.ask(question, lines, choice, cx);
+        self.ask(question, lines, choice, None, cx);
         self.question.update(cx, |q, cx| q.set_value(String::new(), window, cx));
     }
 
-    fn ask(&mut self, question: String, lines: Vec<AskedLines>, choice: (Provider, Option<String>, Option<String>), cx: &mut Context<Self>) {
-        let thread_id = self.active.clone();
+    fn ask(&mut self, question: String, lines: Vec<AskedLines>, choice: (Provider, Option<String>, Option<String>), prepare: Option<usize>, cx: &mut Context<Self>) {
+        let thread_id = if prepare.is_some() { None } else { self.active.clone() };
         let shown_lines = lines.iter().map(|(s, _)| s.clone()).collect();
-        self.pending = Some(Pending { thread_id: thread_id.clone(), question: question.clone(), lines: shown_lines, text: String::new(), comments: Vec::new(), waiting: None, requests: Vec::new() });
+        let pending = Pending { thread_id: thread_id.clone(), question: question.clone(), lines: shown_lines, text: String::new(), comments: Vec::new(), waiting: None, requests: Vec::new() };
+        let (block, role) = if let Some(index) = prepare {
+            let planner = self.planner().unwrap();
+            let id = planner.block_ids[index].clone();
+            let plan = planner.plan.clone().unwrap();
+            self.walk.as_mut().unwrap().background.insert(id.clone(), pending);
+            (Some(id), Some(wispy_core::assistant::WalkthroughRole::Block { plan, index }))
+        } else {
+            self.pending = Some(pending);
+            (self.active_block_id().map(str::to_owned), self.walk.as_ref().map(|walk| walk.role.clone()))
+        };
         // Files hidden by the filter are named to the assistant but their diff is left out.
         // A follow-up goes on with the model and effort chosen now (the agent stays).
         let retune = thread_id.as_ref().map(|_| (choice.1.clone(), choice.2.clone()));
@@ -832,12 +842,10 @@ impl AssistantPanel {
             hidden: if self.walk.is_some() { Vec::new() } else { self.hidden.clone() },
         });
         let (tx, mut rx) = mpsc::unbounded::<AssistantEvent>();
-        let role = self.walk.as_ref().map(|walk| walk.role.clone());
         let task = self.backend.ask_assistant(self.stack_id.clone(), self.lo, self.hi, thread_id, new_thread, retune, lines, question, role, move |event| {
             let _ = tx.unbounded_send(event);
         });
         // A block can leave the foreground and come back while the same turn streams.
-        let block = self.active_block_id().map(str::to_owned);
         cx.spawn(async move |this, cx| {
             while let Some(event) = rx.next().await {
                 let alive = this.update(cx, |this, cx| {
@@ -882,6 +890,8 @@ impl AssistantPanel {
                 if let Some(id) = background {
                     this.walk.as_mut().unwrap().background.remove(id);
                 }
+                let first_plan = result.as_ref().is_ok_and(|t| t.plan.is_some() && !t.messages.last().is_some_and(|m| m.error))
+                    && this.planner().and_then(|t| t.plan.as_ref()).is_none();
                 match result {
                     Ok(thread) => {
                         if background.is_none() {
@@ -897,8 +907,10 @@ impl AssistantPanel {
                     Err(err) => this.note = Some(err),
                 }
                 cx.notify();
+                if let Some(index) = prepare { this.prepared(index, cx); }
                 if background.is_some() { return; }
                 this.pending = None;
+                if first_plan { this.prepare_ahead(0, cx); }
                 // A list read while the answer was streaming lacks it.
                 if this.walk.is_none() {
                     this.load_threads(cx);
@@ -908,6 +920,7 @@ impl AssistantPanel {
                 this.follow_changed();
             });
         }).detach();
+        if prepare.is_some() { return; }
         // The question just sent glides into view even if the conversation was scrolled up, and the
         // answer follows it.
         self.follow = Some(Follow { set: self.scroll.offset().y, dirty: true, scheduled: false });
@@ -949,7 +962,7 @@ impl AssistantPanel {
         self.sign_in = None;
         // Its lines are marked in the gutter already.
         let lines = last.lines.iter().map(|s| (s.clone(), None)).collect();
-        self.ask(last.text.clone(), lines, (thread.provider, thread.model.clone(), thread.effort.clone()), cx);
+        self.ask(last.text.clone(), lines, (thread.provider, thread.model.clone(), thread.effort.clone()), None, cx);
     }
 
     fn delete(&mut self, id: String, cx: &mut Context<Self>) {

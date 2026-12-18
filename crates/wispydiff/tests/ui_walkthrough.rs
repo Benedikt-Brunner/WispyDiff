@@ -29,11 +29,13 @@ async fn walkthrough_advances_to_remaining_block_and_reuses_plan(cx: &mut TestAp
     ui.open(cx, 2).await;
     ui.focus_diff(cx);
     ui.keys(cx, "shift-w");
-    ui.wait(cx, "walkthrough planned", |cx| {
-        ui.session.read(cx).walkthrough.current().is_some_and(|panel| panel.read(cx).threads.iter().any(|t| t.plan.is_some()))
+    ui.wait(cx, "first block prepared on the overview", |cx| {
+        ui.session.read(cx).walkthrough.current().is_some_and(|panel| {
+            let p = panel.read(cx);
+            p.threads.len() == 2 && p.threads.iter().any(|t| t.plan.is_some() && Some(&t.id) == p.active.as_ref())
+        })
     }).await;
-    ui.frame(cx);
-    ui.keys(cx, "j enter");
+    assert!(ui.diff(cx).read_with(cx, |d, _| d.filtered().iter().all(|hidden| !hidden)));
     ui.wait(cx, "block suggestion in the diff", |cx| {
         ui.session.read(cx).drafts.iter().any(|d| {
             d.draft.status == DraftStatus::Suggested && d.draft.body == "Check this edge case."
@@ -51,18 +53,23 @@ async fn walkthrough_advances_to_remaining_block_and_reuses_plan(cx: &mut TestAp
     };
     let first = reviews();
     assert_eq!(first.len(), 1);
-    assert!(first[0].contains("block 2: Second part"));
+    assert!(first[0].contains("block 1: First part"));
+    let panel = ui.session.read_with(cx, |s, _| s.walkthrough.current().unwrap());
+    let ids = panel.read_with(cx, |p, _| p.threads.iter().find(|t| t.plan.is_some()).unwrap().block_ids.clone());
+    ui.frame(cx);
+    ui.keys(cx, "j enter");
+    ui.wait(cx, "second block ready", |cx| panel.read(cx).active.as_ref() == Some(&ids[1])).await;
     let files = ui.diff(cx).read_with(cx, |d, _| d.filtered());
     assert!(files[0] && !files.last().unwrap());
     click_element(&ui, cx, "walkthrough-clear-scope").await;
     assert!(ui.diff(cx).read_with(cx, |d, _| d.filtered().iter().all(|hidden| !hidden)));
     click_element(&ui, cx, "walkthrough-reviewed").await;
-    ui.wait(cx, "review wraps to the first block", |_| {
-        reviews().len() == 2
+    ui.wait(cx, "review wraps to the first block", |cx| {
+        panel.read(cx).active.as_ref() == Some(&ids[0])
     })
     .await;
     let both = reviews();
-    assert!(both[1].contains("block 1: First part"));
+    assert!(both[1].contains("block 2: Second part"));
     assert_ne!(both[0], both[1]);
 
     click_element(&ui, cx, "walkthrough-overview").await;
@@ -92,8 +99,9 @@ async fn leaving_a_streaming_block_keeps_its_turn_and_does_not_steal_focus(cx: &
     ui.keys(cx, "shift-w");
     click_element(&ui, cx, "walkthrough-block-0").await;
     let panel = ui.session.read_with(cx, |s, _| s.walkthrough.current().unwrap());
-    ui.wait(cx, "first answer", |cx| panel.read(cx).threads.len() == 2).await;
+    ui.wait(cx, "opening the first block prepares the second", |cx| panel.read(cx).threads.len() == 3).await;
     let first = panel.read_with(cx, |p, _| p.active.clone().unwrap());
+    assert_eq!(first, panel.read_with(cx, |p, _| p.threads.iter().find(|t| t.plan.is_some()).unwrap().block_ids[0].clone()));
     cx.update_window(ui.window, |_, window, cx| {
         panel.update(cx, |p, cx| p.focus_question(window, cx));
     }).unwrap();
