@@ -106,6 +106,10 @@ impl Cache {
              );
              CREATE INDEX IF NOT EXISTS messages_from ON agent_messages(sender);
              CREATE INDEX IF NOT EXISTS messages_to ON agent_messages(recipient);
+             CREATE TABLE IF NOT EXISTS agent_turns (
+                 chain TEXT PRIMARY KEY,
+                 turns INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS app_state (
                  key TEXT PRIMARY KEY,
                  data TEXT NOT NULL
@@ -409,11 +413,32 @@ impl Cache {
         Ok((through, messages))
     }
 
-    pub(crate) fn agent_messages(&self, id: &str) -> Result<Vec<AgentMessage>> {
+    /// Count branches of the same conversation together, even if two recipients wake at once.
+    pub(crate) fn reserve_followup(&self, chains: &[String]) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for chain in chains {
+            if tx.execute("INSERT INTO agent_turns (chain, turns) VALUES (?1, 1)
+                ON CONFLICT(chain) DO UPDATE SET turns = turns + 1 WHERE turns < 5", [chain])? == 0 {
+                return Ok(false);
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub(crate) fn load_mail(&self, thread: &mut crate::assistant::Thread) -> Result<()> {
         let conn = self.reader()?;
-        let mut stmt = conn.prepare("SELECT data FROM agent_messages WHERE sender = ?1 OR recipient = ?1 ORDER BY seq")?;
-        let rows = stmt.query_map([id], |row| row.get::<_, String>(0))?;
-        rows.map(|data| serde_json::from_str(&data?).map_err(Error::codec)).collect()
+        let mut stmt = conn.prepare("SELECT seq, delivered, data FROM agent_messages WHERE sender = ?1 OR recipient = ?1 ORDER BY seq")?;
+        let mut rows = stmt.query([&thread.id])?;
+        thread.agent_messages.clear();
+        thread.pending_mail = 0;
+        while let Some(row) = rows.next()? {
+            let message: AgentMessage = serde_json::from_str(&row.get::<_, String>(2)?).map_err(Error::codec)?;
+            if message.recipient == thread.id && !row.get::<_, bool>(1)? { thread.pending_mail = row.get(0)?; }
+            thread.agent_messages.push(message);
+        }
+        Ok(())
     }
 
     pub fn put_assistant_thread(&self, thread: &crate::assistant::Thread) -> Result<()> {

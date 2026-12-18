@@ -112,4 +112,20 @@ fn agents_discover_stack_peers_and_queue_verified_requests_until_a_successful_tu
     }
     assert!(prompts[4].contains("Late note") && !prompts[4].contains(request));
     assert_eq!(prompts[5], "again");
+
+    // Each automatic reply sends the note back. The two agents share one five-turn budget.
+    let relay = json!([["send_message", {"agent_id":block.id, "text":"relay", "intent":"information"}]]);
+    service.ask(&stack, (0, 0), Some(&planner.id), None, &[], &format!("tools:{relay}"), |_| {}).unwrap();
+    for id in [&block.id, &planner.id, &block.id, &planner.id, &block.id] {
+        let reply = service.follow_up_mail(&stack, (0, 0), id, |_| {}).unwrap();
+        assert_eq!(reply.pending_mail, 0);
+        assert_eq!(reply.messages.last().unwrap().text, "Assessed 1 updates.");
+        assert_eq!(reply.messages[reply.messages.len() - 2].role, "system");
+    }
+    let held = service.follow_up_mail(&stack, (0, 0), &planner.id, |_| panic!("sixth turn started")).unwrap();
+    assert!(held.pending_mail > 0);
+    let resumed = service.ask(&stack, (0, 0), Some(&planner.id), None, &[], "Continue", |_| {}).unwrap();
+    assert_eq!(resumed.pending_mail, 0);
+    assert_eq!(resumed.messages.len(), held.messages.len() + 2);
+    service.follow_up_mail(&stack, (0, 0), &planner.id, |_| panic!("empty turn started")).unwrap();
 }

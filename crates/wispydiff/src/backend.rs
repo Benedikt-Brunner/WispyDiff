@@ -1320,7 +1320,8 @@ impl Backend {
         retune: Option<(Option<String>, Option<String>)>,
         // The lines attached to the question.
         lines: Vec<wispy_core::assistant::AskedLines>,
-        question: String,
+        // No reviewer question for an automatic mailbox turn.
+        question: Option<String>,
         role: Option<wispy_core::assistant::WalkthroughRole>,
         mut on_event: impl FnMut(AssistantEvent) + Send + 'static,
     ) -> impl Future<Output = Result<Thread, String>> + Send + 'static {
@@ -1342,6 +1343,9 @@ impl Backend {
                         service.retune_assistant_thread(id, model, effort)?;
                     }
                     let emit = |event: &AssistantEvent| on_event(event.clone());
+                    let Some(question) = question else {
+                        return service.follow_up_mail(&snapshot, (lo, hi), thread_id.as_deref().expect("existing mail recipient"), emit);
+                    };
                     match role {
                         Some(role) => service.ask_walkthrough(&snapshot, (lo, hi), thread_id.as_deref(), new_thread, &lines, &question, role, emit),
                         None => service.ask(&snapshot, (lo, hi), thread_id.as_deref(), new_thread, &lines, &question, emit),

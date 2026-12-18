@@ -23,6 +23,7 @@ use crate::stack::StackSnapshot;
 pub(crate) struct ReviewTools<'a> {
     service: &'a PrService,
     caller: &'a crate::assistant::Thread,
+    chains: Vec<String>,
     snapshot: &'a StackSnapshot,
     range: (usize, usize),
     /// The checkout's path with a trailing slash (Codex sometimes names files by absolute path).
@@ -69,11 +70,13 @@ impl<'a> ReviewTools<'a> {
         refs: Vec<DraftRef>,
         on_outcome: &'a (dyn Fn(&CommentOutcome) + Sync),
         caller: &'a crate::assistant::Thread,
+        chains: Vec<String>,
     ) -> Self {
         let checkout = format!("{}/", checkout.to_string_lossy());
         ReviewTools {
             service,
             caller,
+            chains,
             snapshot,
             range,
             checkout,

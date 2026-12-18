@@ -887,6 +887,8 @@ impl WalkthroughRole {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentMessage {
+    #[serde(default)]
+    pub(crate) chains: Vec<String>,
     pub sender: String,
     pub recipient: String,
     pub text: String,
@@ -932,6 +934,9 @@ pub struct Thread {
     /// Both directions, in send order. Hydrated from the mailbox, not written back with turns.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_messages: Vec<AgentMessage>,
+    /// Last undelivered mailbox sequence, or zero. Read alongside agent_messages.
+    #[serde(skip)]
+    pub pending_mail: i64,
     pub created_at: i64,
     /// The review context while no turn has succeeded yet, so asking again still sends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

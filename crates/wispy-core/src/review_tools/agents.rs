@@ -19,7 +19,7 @@ pub(super) fn tools() -> [Tool; 3] {
         },
         Tool {
             name: "send_message",
-            description: "Queue text for another agent's next turn without waking it. For user_request, supply the reviewer's original_message_id from your own read_conversation. Do not broadcast to regular chats.",
+            description: "Queue a message for another agent. Started walkthrough agents can wake automatically. Send only actionable updates, never acknowledgements. For user_request, supply the reviewer's original_message_id from your own read_conversation. Do not broadcast to regular chats.",
             input_schema: json!({"type":"object", "properties":{
                 "agent_id":{"type":"string"}, "text":{"type":"string"},
                 "intent":{"type":"string", "enum":["information", "suggestion", "user_request"]},
@@ -79,7 +79,7 @@ impl ReviewTools<'_> {
             return Err("provide nonempty text up to 16 KiB".into());
         }
         let intent = string(args, "intent")?;
-        let mut message = AgentMessage { sender: self.caller.id.clone(), recipient: id, text, intent, original_message_id: None, original_text: None };
+        let mut message = AgentMessage { chains: self.chains.clone(), sender: self.caller.id.clone(), recipient: id, text, intent, original_message_id: None, original_text: None };
         match message.intent.as_str() {
             "information" | "suggestion" => {}
             "user_request" => {

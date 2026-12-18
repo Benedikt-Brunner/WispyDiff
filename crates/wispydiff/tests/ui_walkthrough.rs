@@ -147,9 +147,18 @@ async fn leaving_a_streaming_block_keeps_its_turn_and_does_not_steal_focus(cx: &
     ui.keys(cx, &secondary("up"));
     assert!(panel.read_with(cx, |p, _| p.testing_pending_text().is_some_and(|s| s.contains("Checking"))));
     ui.keys(cx, &secondary("down"));
+    cx.update_window(ui.window, |_, window, cx| {
+        panel.update(cx, |p, cx| p.focus_question(window, cx));
+    }).unwrap();
+    ui.input(cx, &format!(r#"tools:[["send_message",{{"agent_id":"{first}","text":"One","intent":"information"}}],["send_message",{{"agent_id":"{first}","text":"Two","intent":"information"}}]]"#));
+    ui.keys(cx, "enter");
+    ui.wait(cx, "two updates queued behind the running turn", |cx| {
+        panel.read(cx).threads.iter().any(|t| t.id == first && t.pending_mail > 0 && t.agent_messages.len() == 2)
+    }).await;
     f.go();
-    ui.wait(cx, "background answer saved", |cx| {
-        panel.read(cx).threads.iter().any(|t| t.id == first && t.messages.last().unwrap().text == "Checking finished")
+    ui.wait(cx, "one follow-up after the background answer", |cx| {
+        panel.read(cx).threads.iter().any(|t| t.id == first && t.messages.len() == 6 && t.messages[3].text == "Checking finished"
+            && t.messages[4].role == "system" && t.messages[5].text == "Assessed 2 updates.")
     }).await;
     assert_eq!(panel.read_with(cx, |p, _| p.active.clone()), Some(second));
     ui.close(cx).await;
@@ -219,13 +228,25 @@ async fn new_commits_reach_planner_and_block_without_reloading_the_diff(cx: &mut
     ui.keys(cx, "shift-w");
     click_element(&ui, cx, "walkthrough-block-0").await;
     click_element(&ui, cx, "walkthrough-overview").await;
+    let panel = ui.session.read_with(cx, |s, _| s.walkthrough.current().unwrap());
+    ui.wait(cx, "both agents ready", |cx| panel.read(cx).threads.len() == 2).await;
+    let active = panel.read_with(cx, |p, _| p.active.clone());
+    click_element(&ui, cx, "walkthrough-pause").await;
     f.push("docs/NOTES.md", "New review scope\n");
     ui.refresh(cx).await;
     ui.wait(cx, "revision queued for both agents", |cx| {
-        let panel = ui.session.read(cx).walkthrough.current().unwrap();
         let threads = &panel.read(cx).threads;
-        threads.len() == 2 && threads.iter().all(|t| t.agent_messages.len() == 1 && t.agent_messages[0].text.contains("docs/NOTES.md"))
+        threads.iter().all(|t| t.pending_mail > 0 && t.agent_messages.len() == 1 && t.agent_messages[0].text.contains("docs/NOTES.md"))
     }).await;
+    assert!(panel.read_with(cx, |p, _| p.threads.iter().all(|t| t.messages.len() == 2)));
+    click_element(&ui, cx, "walkthrough-pause").await;
+    ui.wait(cx, "both agents answered automatically", |cx| {
+        panel.read(cx).threads.iter().all(|t| t.pending_mail == 0 && t.messages.len() == 4
+            && t.messages[2].role == "system" && !t.messages[3].error)
+    }).await;
+    ui.refresh(cx).await;
+    assert!(panel.read_with(cx, |p, _| p.threads.iter().all(|t| t.messages.len() == 4 && t.agent_messages.len() == 1)));
+    assert_eq!(panel.read_with(cx, |p, _| p.active.clone()), active);
     assert_eq!(ui.paths(cx), before);
     ui.close(cx).await;
 }

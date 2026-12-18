@@ -9,11 +9,14 @@ pub(super) struct Walk {
     loading: bool,
     start: bool,
     selected: usize,
+    block_id: Option<String>,
     location: usize,
     scroll: gpui_kit::UniformListScrollHandle,
     reviewed: HashSet<String>,
     skipped: HashSet<String>,
     opened: HashSet<String>,
+    paused: bool,
+    attempted: HashMap<String, i64>,
     preparing: HashSet<usize>,
     pub(super) background: HashMap<String, Pending>,
     queue: std::collections::VecDeque<usize>,
@@ -55,11 +58,14 @@ impl DiffViewer {
                     loading: true,
                     start,
                     selected: 0,
+                    block_id: None,
                     location: 0,
                     scroll: gpui_kit::UniformListScrollHandle::new(),
                     reviewed: HashSet::new(),
                     skipped: HashSet::new(),
                     opened: HashSet::new(),
+                    paused: false,
+                    attempted: HashMap::new(),
                     preparing: HashSet::new(),
                     background: HashMap::new(),
                     queue: Default::default(),
@@ -164,9 +170,60 @@ impl AssistantPanel {
         self.threads.iter().find(|t| t.id == *id)
     }
 
-    pub(super) fn active_block_id(&self) -> Option<&str> {
-        let WalkthroughRole::Block { index, .. } = &self.walk.as_ref()?.role else { return None };
-        Some(&self.planner()?.block_ids[*index])
+    pub(super) fn walk_agent(&self) -> Option<&str> {
+        self.walk.as_ref()?.block_id.as_deref().or(self.active.as_deref())
+    }
+
+    // A delegated regrouping can finish while a block is open. Never transfer its
+    // discussion or reviewed mark to the new occupant of its former slot.
+    pub(super) fn reconcile_plan(&mut self, thread: &Thread, cx: &mut Context<Self>) {
+        let Some(plan) = &thread.plan else { return };
+        if self.planner().is_none_or(|p| p.block_ids == thread.block_ids) { return; }
+        let walk = self.walk.as_mut().unwrap();
+        walk.queue.clear();
+        walk.selected = walk.selected.min(plan.blocks.len() - 1);
+        if let Some(id) = &walk.block_id {
+            let slot = thread.block_ids.iter().position(|b| b == id);
+            settings::set(cx, &format!("walkthrough.{}.block", thread.id), slot);
+            if let Some(index) = slot {
+                walk.selected = index;
+                walk.role = WalkthroughRole::Block { plan: plan.clone(), index };
+            }
+        }
+    }
+
+    pub(super) fn wake_agents(&mut self, cx: &mut Context<Self>) {
+        let Some(walk) = &self.walk else { return };
+        if walk.loading || walk.paused { return; }
+        let Some(planner) = self.planner() else { return };
+        let mut free = 2usize.saturating_sub(walk.background.len());
+        let mut ready = Vec::new();
+        for t in &self.threads {
+            if t.pending_mail <= *walk.attempted.get(&t.id).unwrap_or(&0) || walk.background.contains_key(&t.id)
+                || t.messages.last().is_some_and(|m| m.error) { continue; }
+            if t.id == planner.id {
+                if !walk.preparing.is_empty() { continue; }
+            } else if !planner.block_ids.contains(&t.id) { continue; }
+            if self.active.as_ref() == Some(&t.id) {
+                if self.pending.is_some() || !self.question.read(cx).value().trim().is_empty() || !self.attached.is_empty() { continue; }
+            } else if free == 0 { continue; } else { free -= 1; }
+            ready.push((t.id.clone(), t.pending_mail, t.provider));
+        }
+        for (id, seq, provider) in ready {
+            self.walk.as_mut().unwrap().attempted.insert(id.clone(), seq);
+            self.ask("Automatic follow-up".into(), Vec::new(), (provider, None, None), Turn::Mail(id), cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        let Some(planner) = self.planner() else { return };
+        let key = format!("walkthrough.{}.paused", planner.id);
+        let walk = self.walk.as_mut().unwrap();
+        walk.paused = !walk.paused;
+        settings::set(cx, &key, walk.paused);
+        self.wake_agents(cx);
+        self.prepare_next(cx);
     }
 
     fn unstarted(&self, index: usize) -> bool {
@@ -212,19 +269,22 @@ impl AssistantPanel {
         self.prepare_next(cx);
     }
 
-    pub(super) fn prepared(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.walk.as_mut().unwrap().preparing.remove(&index);
+    pub(super) fn turn_finished(&mut self, turn: &Turn, cx: &mut Context<Self>) {
+        if let Turn::Prepare(index) = turn { self.walk.as_mut().unwrap().preparing.remove(index); }
+        self.wake_agents(cx);
         self.prepare_next(cx);
     }
 
     // Reserve room for a foreground question while the rest of the plan is being prepared.
     fn prepare_next(&mut self, cx: &mut Context<Self>) {
         cx.notify();
-        while self.walk.as_ref().unwrap().preparing.len() < 2 {
+        let walk = self.walk.as_ref().unwrap();
+        if walk.paused || (!self.in_block() && self.pending.is_some()) || self.planner().is_some_and(|p| walk.background.contains_key(&p.id)) { return; }
+        while self.walk.as_ref().unwrap().background.len() < 2 {
             let Some(index) = self.walk.as_mut().unwrap().queue.pop_front() else { return };
             self.walk.as_mut().unwrap().preparing.insert(index);
             let choice = (self.provider, (!self.model.is_empty()).then(|| self.model.clone()), (!self.effort.is_empty()).then(|| self.effort.clone()));
-            self.ask("Review this block.".into(), Vec::new(), choice, Some(index), cx);
+            self.ask("Review this block.".into(), Vec::new(), choice, Turn::Prepare(index), cx);
         }
     }
 
@@ -246,6 +306,11 @@ impl AssistantPanel {
             walk.reviewed = settings::get(cx, &format!("{key}.reviewed")).unwrap_or_default();
             walk.skipped = settings::get(cx, &format!("{key}.skipped")).unwrap_or_default();
             walk.opened = settings::get(cx, &format!("{key}.opened")).unwrap_or_default();
+            walk.paused = settings::get(cx, &format!("{key}.paused")).unwrap_or_default();
+            // Restoring a saved conversation must never itself start a paid turn.
+            if !walk.paused {
+                walk.attempted = self.threads.iter().map(|t| (t.id.clone(), t.pending_mail)).collect();
+            }
             self.show_thread(Some(id), cx);
             if let Some(index) = settings::get(cx, &format!("{key}.block")) {
                 self.walk_block(index, false, cx);
@@ -265,7 +330,7 @@ impl AssistantPanel {
 
     fn begin_review(&mut self, question: &str, cx: &mut Context<Self>) {
         let (provider, model, effort) = self.choice();
-        self.ask(question.into(), Vec::new(), (provider, (!model.is_empty()).then_some(model), (!effort.is_empty()).then_some(effort)), None, cx);
+        self.ask(question.into(), Vec::new(), (provider, (!model.is_empty()).then_some(model), (!effort.is_empty()).then_some(effort)), Turn::Question, cx);
     }
 
     pub(super) fn in_block(&self) -> bool {
@@ -274,7 +339,7 @@ impl AssistantPanel {
 
     fn leave_block(&mut self) {
         if let Some(pending) = self.pending.take() {
-            let block = self.active_block_id().expect("returning from a block").to_owned();
+            let block = self.walk_agent().expect("started walkthrough agent").to_owned();
             self.walk.as_mut().unwrap().background.insert(block, pending);
         }
     }
@@ -285,8 +350,11 @@ impl AssistantPanel {
         let id = planner.id.clone();
         settings::set(cx, &format!("walkthrough.{id}.block"), None::<usize>);
         self.walk.as_mut().unwrap().role = WalkthroughRole::Planner;
+        self.walk.as_mut().unwrap().block_id = None;
+        self.pending = self.walk.as_mut().unwrap().background.remove(&id);
         cx.emit(AssistantPanelEvent::ScopeBlock(None));
         self.show_thread(Some(id), cx);
+        self.wake_agents(cx);
     }
 
     pub(super) fn move_block(&mut self, delta: isize, open: bool, cx: &mut Context<Self>) {
@@ -304,13 +372,13 @@ impl AssistantPanel {
 
     fn walk_block(&mut self, index: usize, start: bool, cx: &mut Context<Self>) {
         let walk = self.walk.as_ref().unwrap();
-        if walk.loading || (self.pending.is_some() && !self.in_block()) { return; }
-        if self.in_block() && walk.selected == index { return; }
+        if walk.loading { return; }
         let Some(planner) = self.planner() else { return };
         let Some(plan) = &planner.plan else { return };
         let Some(block) = plan.blocks.get(index) else { return };
         let role = WalkthroughRole::Block { plan: plan.clone(), index };
         let block_id = planner.block_ids[index].clone();
+        if walk.block_id.as_ref() == Some(&block_id) { return; }
         let id = self.block_thread(index).map(|t| t.id.clone());
         if !start && id.is_none() { return; }
         cx.emit(AssistantPanelEvent::ScopeBlock(Some(scope(block))));
@@ -322,6 +390,7 @@ impl AssistantPanel {
         if walk.opened.insert(block_id.clone()) { settings::set(cx, &format!("{key}.opened"), &walk.opened); }
         walk.queue.retain(|i| *i != index);
         walk.selected = index;
+        walk.block_id = Some(block_id.clone());
         walk.location = location;
         walk.role = role;
         self.pending = walk.background.remove(&block_id);
@@ -339,7 +408,7 @@ impl AssistantPanel {
         walk.location = next;
         cx.emit(AssistantPanelEvent::WalkLocation(location.clone()));
         if delta != 0 {
-            let id = self.active_block_id().unwrap();
+            let id = self.walk_agent().unwrap();
             settings::set(cx, &format!("walkthrough.{id}.location"), next);
         }
         cx.notify();
@@ -350,7 +419,7 @@ impl AssistantPanel {
         let Some((id, ids)) = self.planner().map(|p| (p.id.clone(), p.block_ids.clone())) else { return };
         let walk = self.walk.as_mut().unwrap();
         let WalkthroughRole::Block { index, .. } = &walk.role else { return };
-        let block = &ids[*index];
+        let Some(block) = ids.get(*index).filter(|b| Some(*b) == walk.block_id.as_ref()) else { return };
         walk.reviewed.remove(block);
         walk.skipped.remove(block);
         if skip { walk.skipped.insert(block.clone()); } else { walk.reviewed.insert(block.clone()); }
@@ -375,7 +444,11 @@ impl AssistantPanel {
                 .child(button("‹ All blocks", false, cx).id("walkthrough-overview")
                     .on_click(cx.listener(|this, _, _, cx| this.walk_overview(cx))).test_support())
                 .child(format!("Block {} of {}", index + 1, plan.blocks.len())),
-        }.into_any_element()
+        }.when(self.planner().is_some(), |d| {
+            let paused = self.walk.as_ref().unwrap().paused;
+            d.child(button(if paused { "Resume agents" } else { "Pause agents" }, paused, cx)
+                .id("walkthrough-pause").on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))).test_support())
+        }).into_any_element()
     }
 
     pub(super) fn walk_controls(&self, opts: &RenderOptions, cx: &Context<Self>) -> AnyElement {
@@ -385,6 +458,13 @@ impl AssistantPanel {
             walk.background.get(id).is_some_and(|turn| !turn.requests.is_empty())
         }));
         let section = div().w_full().flex().flex_col().p(u(12.)).gap(u(8.)).border_b_1().border_color(p.border)
+            .when(self.planner().is_some_and(|t| walk.background.get(&t.id).is_some_and(|p| !p.requests.is_empty())), |d| {
+                d.child(button("Planner requests repository access ›", false, cx).id("planner-access")
+                    .on_click(cx.listener(|this, _, _, cx| this.walk_overview(cx))))
+            })
+            .when(self.pending.is_none() && self.threads.iter().any(|t| Some(&t.id) == self.active.as_ref() && t.pending_mail > 0), |d| {
+                d.child(div().text_color(p.fg_muted).child("Updates queued · Send a message to continue"))
+            })
             .when_some(request, |d, i| d.child(button(format!("Block {} requests repository access ›", i + 1), false, cx)
                 .id("walkthrough-access").text_color(p.accent)
                 .on_click(cx.listener(move |this, _, _, cx| this.walk_block(i, true, cx))).test_support()));
@@ -412,7 +492,8 @@ impl AssistantPanel {
                         button(arrow, false, cx).id(id).when(!enabled, |d| d.opacity(0.4).cursor_default())
                             .when(enabled, |d| d.on_click(cx.listener(move |this, _, _, cx| this.step_location(delta, cx)))).test_support()
                     })))
-                .when(self.pending.is_none(), |d| d.child(div().flex().flex_wrap().gap(u(6.))
+                .when(!self.planner().is_some_and(|t| t.block_ids.get(*index) == walk.block_id.as_ref()), |d| d.child("Block replaced · See all blocks for the updated plan"))
+                .when(self.pending.is_none() && self.planner().is_some_and(|t| t.block_ids.get(*index) == walk.block_id.as_ref()), |d| d.child(div().flex().flex_wrap().gap(u(6.))
                     .child(button("Reviewed & next", true, cx).id("walkthrough-reviewed").on_click(cx.listener(|this, _, _, cx| this.finish_block(false, true, cx))).test_support())
                     .child(button(if self.active.as_ref().is_some_and(|id| walk.reviewed.contains(id)) { "✓ Reviewed" } else { "Mark reviewed" }, false, cx).id("walkthrough-stay").on_click(cx.listener(|this, _, _, cx| this.finish_block(false, false, cx))).test_support())
                     .child(button("Skip", false, cx).id("walkthrough-skip").on_click(cx.listener(|this, _, _, cx| this.finish_block(true, true, cx))).test_support())))
@@ -449,7 +530,7 @@ impl AssistantPanel {
                 let n = walk.preparing.len() + walk.queue.len();
                 d.child(div().text_color(p.fg_muted).child(if n == 1 { "Preparing 1 block…".into() } else { format!("Preparing {n} blocks…") }))
             })
-            .when(self.pending.is_none() && !walk.loading && walk.queue.is_empty() && (0..count).any(|i| self.unstarted(i)), |d| {
+            .when(!walk.paused && self.pending.is_none() && !walk.loading && walk.queue.is_empty() && (0..count).any(|i| self.unstarted(i)), |d| {
                 d.child(button("Prepare all", false, cx).id("walkthrough-prepare").on_click(cx.listener(|this, _, _, cx| this.prepare_all(cx))).test_support())
             }).into_any_element()
     }
@@ -473,7 +554,7 @@ impl AssistantPanel {
         div().id(SharedString::from(format!("walkthrough-block-{i}"))).w_full().h(u(62.)).px(u(8.)).flex().flex_col().justify_center().gap(u(4.))
             .border_t_1().border_color(p.border)
             .when(i == walk.selected, |d| d.bg(p.selection))
-            .when(self.pending.is_none(), |d| d.cursor_pointer().hover(|d| d.bg(p.bg_elevated)).on_click(cx.listener(move |this, _, _, cx| this.walk_block(i, true, cx))))
+            .when(!walk.loading, |d| d.cursor_pointer().hover(|d| d.bg(p.bg_elevated)).on_click(cx.listener(move |this, _, _, cx| this.walk_block(i, true, cx))))
             .child(div().flex().items_center().gap(u(6.))
                 .child(div().text_color(p.accent).child(mark))
                 .child(div().flex_1().min_w(px(0.)).text_ellipsis().font_weight(FontWeight::SEMIBOLD).child(format!("{}. {}", i + 1, preview(&block.title))))

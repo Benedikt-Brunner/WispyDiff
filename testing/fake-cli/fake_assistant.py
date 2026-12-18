@@ -60,6 +60,13 @@ def main(provider):
             "path": changed_files(prompt)[-1], "body": "Check this edge case.",
         })
         answer = "Review ready."
+    if "Automatic follow-up, no new reviewer instruction." in prompt:
+        mail = json.loads(prompt.splitlines()[0].split(": ", 1)[1])
+        answer = f"Assessed {len(mail)} updates."
+        if mail[0]["text"] == "relay":
+            Tools(provider, args).call("send_message", {
+                "agent_id": mail[0]["sender"], "text": "relay", "intent": "information",
+            })
     if question.startswith("say:"):
         answer = question[len("say:"):].replace("\\n", "\n")
 
