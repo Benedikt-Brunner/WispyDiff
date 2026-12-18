@@ -194,6 +194,7 @@ pub struct Backend {
     github: Option<(String, String)>,
     // Taken on drop so the last Arc may safely be released on a runtime worker.
     runtime: Option<Runtime>,
+    walkthrough_slots: tokio::sync::Semaphore,
     data_dir: PathBuf,
     service: OnceLock<Result<Arc<PrService>, String>>,
     /// Set by [`Backend::shut_down`].
@@ -244,6 +245,7 @@ impl Backend {
     fn build(data_dir: PathBuf, github: Option<(String, String)>) -> Arc<Self> {
         Arc::new(Self {
             github,
+            walkthrough_slots: tokio::sync::Semaphore::new(3),
             runtime: Some(
                 tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
@@ -377,6 +379,12 @@ impl Backend {
                 return Ok(Refreshed::Same(snapshot.stack.prs));
             }
             let (snapshot, view) = backend.load_focus(&service, Arc::new(snapshot)).await?;
+            if let Some(loaded) = backend.stack(&known_stack_id) {
+                let latest = snapshot.clone();
+                if let Err(error) = backend.blocking(move || service.notify_walkthroughs(&loaded, &latest)).await {
+                    eprintln!("Could not notify walkthroughs: {error}");
+                }
+            }
             Ok(Refreshed::Moved(Box::new(backend.open_stack(snapshot, view, false))))
         });
         async move { task.await.map_err(|e| e.to_string())? }
@@ -1312,11 +1320,18 @@ impl Backend {
         retune: Option<(Option<String>, Option<String>)>,
         // The lines attached to the question.
         lines: Vec<wispy_core::assistant::AskedLines>,
-        question: String,
+        // No reviewer question for an automatic mailbox turn.
+        question: Option<String>,
+        role: Option<wispy_core::assistant::WalkthroughRole>,
         mut on_event: impl FnMut(AssistantEvent) + Send + 'static,
     ) -> impl Future<Output = Result<Thread, String>> + Send + 'static {
         let backend = self.clone();
         let task = self.runtime().spawn(async move {
+            let _slot = if role.is_some() {
+                Some(backend.walkthrough_slots.acquire().await.expect("walkthrough pool stays open"))
+            } else {
+                None
+            };
             let (snapshot, service) = (backend.snapshot_of(&stack_id)?, backend.service()?);
             // The first prompt names the reviewer; ask GitHub once (it's kept), not for long offline.
             if new_thread.is_some() && service.known_viewer().is_none() {
@@ -1327,17 +1342,14 @@ impl Backend {
                     if let (Some(id), Some((model, effort))) = (thread_id.as_deref(), retune) {
                         service.retune_assistant_thread(id, model, effort)?;
                     }
-                    service.ask(
-                        &snapshot,
-                        (lo, hi),
-                        thread_id.as_deref(),
-                        new_thread,
-                        &lines,
-                        &question,
-                        |event| {
-                            on_event(event.clone());
-                        },
-                    )
+                    let emit = |event: &AssistantEvent| on_event(event.clone());
+                    let Some(question) = question else {
+                        return service.follow_up_mail(&snapshot, (lo, hi), thread_id.as_deref().expect("existing mail recipient"), emit);
+                    };
+                    match role {
+                        Some(role) => service.ask_walkthrough(&snapshot, (lo, hi), thread_id.as_deref(), new_thread, &lines, &question, role, emit),
+                        None => service.ask(&snapshot, (lo, hi), thread_id.as_deref(), new_thread, &lines, &question, emit),
+                    }
                 })
                 .await
         });
@@ -1434,6 +1446,17 @@ impl Backend {
             backend
                 .blocking(move || service.assistant_threads(&snapshot))
                 .await
+        });
+        async move { task.await.map_err(|e| e.to_string())? }
+    }
+
+    pub fn decide_plan_change(
+        self: &Arc<Self>, id: String, change: String, apply: bool,
+    ) -> impl Future<Output = Result<Thread, String>> + Send + 'static {
+        let backend = self.clone();
+        let task = self.runtime().spawn(async move {
+            let service = backend.service()?;
+            backend.blocking(move || service.decide_plan_change(&id, &change, apply)).await
         });
         async move { task.await.map_err(|e| e.to_string())? }
     }

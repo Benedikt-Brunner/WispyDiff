@@ -3,12 +3,14 @@
 //! changed, add a draft comment on head lines, list the drafts by ref, edit or delete one; wait
 //! for another repository's checkout, or ask the reviewer to let it read one.
 
-use std::collections::HashMap;
+mod agents;
+
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
-use crate::assistant::{draft_label, draft_listing, draft_ref, ChangedFile, CommentAction, CommentOutcome, DraftRef};
+use crate::assistant::{draft_label, draft_listing, draft_ref, ChangedFile, CommentAction, CommentOutcome, DraftRef, WalkthroughPlan, WalkthroughRole};
 use crate::drafts::{DraftKind, DraftStatus};
 use crate::github::Side;
 use crate::mcp::Tool;
@@ -20,6 +22,8 @@ use crate::stack::StackSnapshot;
 /// hears of every change as it happens.
 pub(crate) struct ReviewTools<'a> {
     service: &'a PrService,
+    caller: &'a crate::assistant::Thread,
+    chains: Vec<String>,
     snapshot: &'a StackSnapshot,
     range: (usize, usize),
     /// The checkout's path with a trailing slash (Codex sometimes names files by absolute path).
@@ -65,10 +69,14 @@ impl<'a> ReviewTools<'a> {
         checkout: &std::path::Path,
         refs: Vec<DraftRef>,
         on_outcome: &'a (dyn Fn(&CommentOutcome) + Sync),
+        caller: &'a crate::assistant::Thread,
+        chains: Vec<String>,
     ) -> Self {
         let checkout = format!("{}/", checkout.to_string_lossy());
         ReviewTools {
             service,
+            caller,
+            chains,
             snapshot,
             range,
             checkout,
@@ -275,7 +283,7 @@ impl<'a> ReviewTools<'a> {
         Ok(view)
     }
 
-    fn add(&self, args: &Value) -> Result<String, String> {
+    fn add(&self, action: CommentAction, args: &Value) -> Result<String, String> {
         let path = self.relative(string(args, "path")?);
         let body = string(args, "body")?;
         let line = |key| args[key].as_u64().map(|n| n as u32);
@@ -287,7 +295,7 @@ impl<'a> ReviewTools<'a> {
         let pr = args["pr"].as_u64();
         // Lines of another PR's head aren't the checkout's, so the card doesn't link them.
         let shown = if pr.is_some() { None } else { lines };
-        let mut outcome = CommentOutcome { action: CommentAction::Add, path: Some(path.clone()), lines: shown, target: None, label: None, body: Some(body.clone()), draft: None, error: None };
+        let mut outcome = CommentOutcome { action, path: Some(path.clone()), lines: shown, target: None, label: None, body: Some(body.clone()), draft: None, error: None };
         let placed = match (lines, pr) {
             (Some((start, end)), _) if start == 0 || start > end => Err(format!("{start}–{end} isn't a line range")),
             (_, None) => self.view().and_then(|view| crate::anchors::head_target(&view, &path, lines)),
@@ -313,15 +321,26 @@ impl<'a> ReviewTools<'a> {
                 reply_to: None,
                 assistant: true,
             };
-            self.service.create_draft(self.snapshot, new).map_err(|e| e.to_string())
+            let status = if action == CommentAction::Suggest { DraftStatus::Suggested } else { DraftStatus::Draft };
+            self.service.add_agent_comment(self.snapshot, new, status, &self.caller.id).map_err(|e| e.to_string())
         });
         let result = match draft {
-            Ok(draft) => {
-                let mut state = self.lock();
-                let name = draft_ref(&mut state.0, &draft.id, &body);
+            Ok((draft, created)) => {
                 let label = draft_label(draft.kind, draft.path.as_deref(), draft.line.map(|end| (draft.start_line.unwrap_or(end), end)), draft.pr);
-                let text = format!("Added draft {name} on {label}.");
-                (outcome.target, outcome.label, outcome.draft) = (Some(name), Some(label), Some(draft.id));
+                let text = if draft.status == DraftStatus::Suggested {
+                    outcome.action = CommentAction::Suggest;
+                    let verb = if created { "Suggested" } else { "Already suggested" };
+                    format!("{verb} comment {} on {label} for the reviewer to accept or dismiss.", draft.id)
+                } else {
+                    outcome.action = CommentAction::Add;
+                    let name = draft_ref(&mut self.lock().0, &draft.id, &body);
+                    let verb = if created { "Added" } else { "Already exists as" };
+                    let text = format!("{verb} draft {name} on {label}.");
+                    outcome.target = Some(name);
+                    text
+                };
+                outcome.label = Some(label);
+                outcome.draft = Some(draft.id);
                 Ok(text)
             }
             Err(why) => {
@@ -335,7 +354,7 @@ impl<'a> ReviewTools<'a> {
 
     /// The whole stack's drafts: the assistant may comment on any of its PRs.
     fn list(&self) -> Result<String, String> {
-        let drafts = self.service.listed_drafts(self.snapshot).map_err(|e| e.to_string())?;
+        let drafts = self.service.listed_drafts(self.snapshot, &self.caller.id).map_err(|e| e.to_string())?;
         Ok(draft_listing(&mut self.lock().0, &drafts))
     }
 
@@ -360,33 +379,85 @@ impl<'a> ReviewTools<'a> {
         let Some(known) = state.0.iter_mut().find(|r| r.name == name) else {
             return Err((format!("there's no draft {name}"), " (list_drafts shows the drafts by ref)"));
         };
-        let draft = self.service.draft(&known.draft).map_err(|e| (e.to_string(), ""))?;
-        let Some(draft) = draft.filter(|d| matches!(d.status, DraftStatus::Draft | DraftStatus::Failed)) else {
-            return Err((format!("{name} is no longer a draft"), ""));
-        };
-        outcome.label = Some(draft_label(draft.kind, draft.path.as_deref(), draft.line.map(|end| (draft.start_line.unwrap_or(end), end)), draft.pr));
-        if known.seen.as_deref() != Some(draft.body.as_str()) {
-            return Err((format!("the reviewer changed {name} since you last saw it"), " (list_drafts shows its text now)"));
-        }
-        let done = match body {
-            Some(body) => {
-                self.service.update_draft(&draft.id, Some(body.clone()), None).map_err(|e| (e.to_string(), ""))?;
-                known.seen = Some(body);
-                format!("Updated {name}.")
+        let mut hint = "";
+        let result = self.service.change_agent_comment(&known.draft, |draft| {
+            let Some(mut draft) = draft.filter(|d| matches!(d.status, DraftStatus::Draft | DraftStatus::Failed)
+                && d.repo == self.snapshot.repo_slug() && self.snapshot.stack.prs.iter().any(|p| p.number == d.pr)) else {
+                return Err(crate::Error::Assistant(format!("{name} is no longer a draft")));
+            };
+            outcome.label = Some(draft_label(draft.kind, draft.path.as_deref(), draft.line.map(|end| (draft.start_line.unwrap_or(end), end)), draft.pr));
+            if known.seen.as_deref() != Some(draft.body.as_str()) {
+                hint = " (list_drafts shows its text now)";
+                return Err(crate::Error::Assistant(format!("the reviewer changed {name} since you last saw it")));
             }
-            None => {
-                self.service.delete_draft(&draft.id).map_err(|e| (e.to_string(), ""))?;
-                known.seen = None;
-                format!("Deleted {name}.")
+            if draft.auto_owner.as_deref() != Some(&self.caller.id) {
+                return Err(crate::Error::Assistant(format!("{name} is protected; propose the change to the reviewer in chat")));
             }
-        };
-        outcome.draft = Some(draft.id);
-        Ok(done)
+            let Some(body) = body else { return Ok(None) };
+            draft.body = body;
+            draft.updated_at = crate::drafts::now();
+            draft.status = DraftStatus::Draft;
+            draft.error = None;
+            Ok(Some(draft))
+        }).map_err(|e| (e.to_string(), hint))?;
+        outcome.draft = Some(known.draft.clone());
+        known.seen = result.map(|draft| draft.body);
+        Ok(if known.seen.is_some() { format!("Updated {name}.") } else { format!("Deleted {name}.") })
     }
 
     /// `path` relative to the checkout.
     fn relative(&self, path: String) -> String {
         path.strip_prefix(&self.checkout).unwrap_or(&path).trim_start_matches("./").to_string()
+    }
+
+    fn set_plan(&self, args: &Value, propose: bool) -> Result<String, String> {
+        if !matches!(self.caller.walkthrough, Some(WalkthroughRole::Planner)) {
+            return Err("only the walkthrough planner can call set_plan".into());
+        }
+        let plan: WalkthroughPlan = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        if plan.goal.trim().is_empty() || plan.blocks.is_empty() {
+            return Err("provide a goal and at least one block".into());
+        }
+        let mut titles = HashSet::new();
+        for block in &plan.blocks {
+            if block.title.trim().is_empty() || block.description.trim().is_empty() || block.files.is_empty() {
+                return Err("each block needs a title, description and at least one file".into());
+            }
+            if !titles.insert(block.title.trim()) {
+                return Err(format!("duplicate block title: {}", block.title));
+            }
+        }
+        let view = self.view()?;
+        let changed: std::collections::HashMap<_, _> = view.summary.files.iter().map(|f| (f.path.as_str(), f)).collect();
+        let mut missing: BTreeSet<_> = changed.keys().copied().collect();
+        for block in &plan.blocks {
+            let mut seen = HashSet::new();
+            for location in &block.files {
+                let path = location.path();
+                let Some(file) = changed.get(path) else { return Err(format!("`{path}` isn't changed in this range")) };
+                if !seen.insert(location) {
+                    return Err(format!("duplicate location for `{path}` in `{}`", block.title));
+                }
+                if let crate::assistant::WalkthroughLocation::Lines { side, start_line, end_line, .. } = location {
+                    let limit = if *side == crate::github::Side::Left { file.old_lines } else { file.new_lines };
+                    if *start_line == 0 || start_line > end_line || *end_line > limit {
+                        return Err(format!("invalid range {start_line}–{end_line}: `{path}` has {limit} lines on the {side:?} side; use a plain path for a whole file"));
+                    }
+                }
+                missing.remove(path);
+            }
+        }
+        for path in &plan.excluded {
+            if path.trim().is_empty() || !missing.remove(path.as_str()) {
+                return Err(format!("expected a unique changed path, got `{path}`"));
+            }
+        }
+        if !missing.is_empty() {
+            return Err(format!("assign or exclude: {}", missing.into_iter().collect::<Vec<_>>().join(", ")));
+        }
+        let reason = propose.then(|| string(args, "reason")).transpose()?;
+        self.service.publish_plan(&self.caller.id, plan, reason, args["original_message_id"].as_str()).map_err(|e| e.to_string())?;
+        Ok(if propose { "Waiting for reviewer approval." } else { "Walkthrough plan saved." }.into())
     }
 
     fn view(&self) -> Result<Arc<DiffView>, String> {
@@ -410,6 +481,17 @@ impl<'a> ReviewTools<'a> {
 
 impl crate::mcp::Tools for ReviewTools<'_> {
     fn list(&self) -> Vec<Tool> {
+        let comment_schema = || json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "Repo-relative path." },
+                "start_line": { "type": "integer", "minimum": 1, "description": "First commented line in the checkout (or at `pr`'s head); leave out start_line and end_line to comment on the whole file." },
+                "end_line": { "type": "integer", "minimum": 1, "description": "Last commented line (defaults to start_line)." },
+                "pr": { "type": "integer", "description": "A PR number of the stack, to comment on lines of that PR's head instead of the checkout's." },
+                "body": { "type": "string", "description": "The comment, GitHub Markdown. A ```suggestion block replaces exactly the commented lines." },
+            },
+            "required": ["path", "body"],
+        });
         let mut tools = vec![
             Tool {
                 name: "file_diff",
@@ -445,28 +527,23 @@ impl crate::mcp::Tools for ReviewTools<'_> {
                     head (not removed ones). With `pr`, it goes to that PR of the stack instead, in view or not, on a \
                     file it changed, and the lines are lines at that PR's head, numbered as `file_diff` with that PR \
                     shows them: use it to put a comment on the PR it's really about, such as the lower PR that \
-                    introduced the code. Returns the new draft's ref.",
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string", "description": "Repo-relative path." },
-                        "start_line": { "type": "integer", "minimum": 1, "description": "First commented line in the checkout (or at `pr`'s head); leave out start_line and end_line to comment on the whole file." },
-                        "end_line": { "type": "integer", "minimum": 1, "description": "Last commented line (defaults to start_line)." },
-                        "pr": { "type": "integer", "description": "A PR number of the stack, to comment on lines of that PR's head instead of the checkout's." },
-                        "body": { "type": "string", "description": "The comment, GitHub Markdown. A ```suggestion block replaces exactly the commented lines." },
-                    },
-                    "required": ["path", "body"],
-                }),
+                    introduced the code. Returns the draft ref or the existing identical proposal ID.",
+                input_schema: comment_schema(),
+            },
+            Tool {
+                name: "suggest_draft_comment",
+                description: "Proposes a comment for the reviewer to accept or dismiss, using the same lines, files and PRs as \
+                    `add_draft_comment`. Returns a local proposal ID or the existing identical draft ref.",
+                input_schema: comment_schema(),
             },
             Tool {
                 name: "list_drafts",
-                description: "Lists the pending draft comments on the stack's PRs (the reviewer's and yours) by ref, with \
-                    where they are and their text. List them before changing drafts you didn't just write.",
+                description: "Lists pending draft comments across the stack by ref, owner, location and text. Only drafts marked 'by you' are editable.",
                 input_schema: json!({ "type": "object", "properties": {} }),
             },
             Tool {
                 name: "edit_draft",
-                description: "Replaces the text of a draft comment, by ref. Refused if the reviewer changed it since you last saw it.",
+                description: "Replaces the text of your own automatic draft by ref, unless the reviewer touched it.",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -478,7 +555,7 @@ impl crate::mcp::Tools for ReviewTools<'_> {
             },
             Tool {
                 name: "delete_draft",
-                description: "Deletes a draft comment, by ref. Refused if the reviewer changed it since you last saw it.",
+                description: "Deletes your own automatic draft by ref, unless the reviewer touched it.",
                 input_schema: json!({
                     "type": "object",
                     "properties": { "ref": { "type": "string", "description": "e.g. \"d3\"" } },
@@ -500,6 +577,53 @@ impl crate::mcp::Tools for ReviewTools<'_> {
                     }),
                 });
             }
+        }
+        tools.extend(agents::tools());
+        if matches!(self.caller.walkthrough, Some(WalkthroughRole::Planner)) {
+            let mut schema = json!({
+                    "type": "object",
+                    "properties": {
+                        "goal": { "type": "string" },
+                        "blocks": { "type": "array", "minItems": 1, "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": { "type": "string" },
+                                "description": { "type": "string" },
+                                "files": { "type": "array", "minItems": 1,
+                                    "description": "Ordered locations. Use a changed path for a whole file or inclusive 1-based ranges from the net diff (LEFT base, RIGHT head). A path can have several ranges.",
+                                    "items": { "oneOf": [{ "type": "string" }, {
+                                        "type": "object", "required": ["path", "side", "start_line", "end_line"],
+                                        "properties": {
+                                            "path": { "type": "string" }, "side": { "enum": ["LEFT", "RIGHT"] },
+                                            "start_line": { "type": "integer", "minimum": 1 }, "end_line": { "type": "integer", "minimum": 1 }
+                                        }
+                                    }] }
+                                }
+                            },
+                            "required": ["title", "description", "files"]
+                        } },
+                        "excluded": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["goal", "blocks", "excluded"]
+                });
+            if self.caller.plan.is_some() {
+                let mut proposal = schema.clone();
+                proposal["properties"]["reason"] = json!({"type":"string"});
+                proposal["required"] = json!(["goal", "blocks", "excluded", "reason"]);
+                tools.push(Tool {
+                    name: "propose_plan_change",
+                    description: "Show the reviewer a proposed full replacement plan. Explain what moves and why in reason. Wait for Apply before treating it as active.",
+                    input_schema: proposal,
+                });
+                schema["properties"]["original_message_id"] = json!({"type":"string"});
+            }
+            tools.push(Tool {
+                name: "set_plan",
+                description: "Publish the full walkthrough in reading order. Assign each changed repo-relative path to one or more blocks or exclude it once. Revisions require original_message_id for the exact reviewer instruction.",
+                input_schema: schema,
+            });
+        }
+        if self.contexts.is_some() {
             tools.push(Tool {
                 name: "request_repository",
                 description: "Asks the reviewer to let you read another repository you don't have, e.g. the framework or \
@@ -523,9 +647,13 @@ impl crate::mcp::Tools for ReviewTools<'_> {
 
     fn call(&self, name: &str, args: &Value) -> Result<String, String> {
         match name {
+            "list_agents" | "read_conversation" | "send_message" => self.agent_tool(name, args),
+            "set_plan" => self.set_plan(args, false),
+            "propose_plan_change" => self.set_plan(args, true),
             "file_diff" => self.diff(args),
             "pr_files" => self.pr_files(args),
-            "add_draft_comment" => self.add(args),
+            "add_draft_comment" => self.add(CommentAction::Add, args),
+            "suggest_draft_comment" => self.add(CommentAction::Suggest, args),
             "list_drafts" => self.list(),
             "edit_draft" => self.change(CommentAction::Edit, args),
             "delete_draft" => self.change(CommentAction::Delete, args),

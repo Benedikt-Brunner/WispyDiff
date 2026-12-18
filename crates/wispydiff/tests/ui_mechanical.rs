@@ -86,5 +86,15 @@ async fn mechanical_changes_fold_open_on_click_and_m_shows_all(cx: &mut TestAppC
     ui.keys(cx, "m");
     ui.diff(cx).read_with(cx, |d, _| assert_eq!(d.segment(renamed).mode, Mode::Collapsed));
     assert_eq!(fold_rows(&ui, cx, mixed).len(), 1);
+
+    // A range inside the reformatted call must highlight the actual lines, not the fold.
+    let diff = ui.diff(cx);
+    diff.update(cx, |d, cx| d.jump_to_line(mixed, 4, 6, cx));
+    ui.frames(cx);
+    diff.read_with(cx, |d, _| {
+        let flash = d.flash.unwrap();
+        assert_eq!(d.unified_lines(mixed, flash.from).0, Some(4));
+        assert_eq!(d.unified_lines(mixed, flash.to).0, Some(6));
+    });
     ui.close(cx).await;
 }

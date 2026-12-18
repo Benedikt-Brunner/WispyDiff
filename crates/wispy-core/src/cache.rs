@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::assistant::AgentMessage;
 use crate::drafts::Draft;
 use crate::error::{Error, Result};
 use crate::github::ReviewThread;
@@ -95,6 +96,19 @@ impl Cache {
                  id TEXT PRIMARY KEY,
                  repo TEXT NOT NULL,
                  data TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS agent_messages (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 sender TEXT NOT NULL,
+                 recipient TEXT NOT NULL,
+                 delivered INTEGER NOT NULL DEFAULT 0,
+                 data TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS messages_from ON agent_messages(sender);
+             CREATE INDEX IF NOT EXISTS messages_to ON agent_messages(recipient);
+             CREATE TABLE IF NOT EXISTS agent_turns (
+                 chain TEXT PRIMARY KEY,
+                 turns INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS app_state (
                  key TEXT PRIMARY KEY,
@@ -205,12 +219,60 @@ impl Cache {
     }
 
     pub fn put_draft(&self, draft: &Draft) -> Result<()> {
+        Self::write_draft(&self.conn(), draft)
+    }
+
+    fn write_draft(conn: &Connection, draft: &Draft) -> Result<()> {
         let data = serde_json::to_string(draft).map_err(Error::codec)?;
-        self.conn().execute(
+        conn.execute(
             "INSERT OR REPLACE INTO drafts (id, repo, pr, data) VALUES (?1, ?2, ?3, ?4)",
             params![draft.id, draft.repo, draft.pr as i64, data],
         )?;
         Ok(())
+    }
+
+    fn duplicate(conn: &Connection, draft: &Draft) -> Result<Option<Draft>> {
+        let mut stmt = conn.prepare("SELECT data FROM drafts WHERE repo = ?1 AND pr = ?2 AND id != ?3")?;
+        let rows = stmt.query_map(params![draft.repo, draft.pr as i64, draft.id], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let existing: Draft = serde_json::from_str(&row?).map_err(Error::codec)?;
+            if existing.status != crate::drafts::DraftStatus::Posted && existing.same_comment(draft) {
+                return Ok(Some(existing));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Reserve the writer before checking: two simultaneous submissions share one ID and owner.
+    pub(crate) fn add_agent_comment(&self, draft: Draft) -> Result<(Draft, bool)> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(existing) = Self::duplicate(&tx, &draft)? {
+            return Ok((existing, false));
+        }
+        Self::write_draft(&tx, &draft)?;
+        tx.commit()?;
+        Ok((draft, true))
+    }
+
+    /// Read and change a single draft under the same writer lock, including ownership checks.
+    /// A change returning None deletes it. A missing draft is never recreated.
+    pub(crate) fn change_draft(&self, id: &str, change: impl FnOnce(Option<Draft>) -> Result<Option<Draft>>) -> Result<Option<Draft>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let data: Option<String> = tx.query_row("SELECT data FROM drafts WHERE id = ?1", [id], |row| row.get(0)).optional()?;
+        let current = data.map(|d| serde_json::from_str(&d).map_err(Error::codec)).transpose()?;
+        let changed = change(current)?;
+        if let Some(draft) = &changed {
+            if draft.auto_owner.is_some() && Self::duplicate(&tx, draft)?.is_some() {
+                return Err(Error::Assistant("an identical comment already exists here".into()));
+            }
+            Self::write_draft(&tx, draft)?;
+        } else {
+            tx.execute("DELETE FROM drafts WHERE id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub fn delete_draft(&self, id: &str) -> Result<()> {
@@ -328,12 +390,74 @@ impl Cache {
         Ok(checkpoints)
     }
 
-    pub fn put_assistant_thread(&self, thread: &crate::assistant::Thread) -> Result<()> {
-        let data = serde_json::to_string(thread).map_err(Error::codec)?;
+    pub(crate) fn enqueue(&self, message: &AgentMessage) -> Result<()> {
+        let data = serde_json::to_string(message).map_err(Error::codec)?;
         self.conn().execute(
+            "INSERT INTO agent_messages (sender, recipient, data) SELECT ?1, ?2, ?3
+             WHERE NOT ?4 OR NOT EXISTS (SELECT 1 FROM agent_messages WHERE sender = ?1 AND recipient = ?2)",
+            params![message.sender, message.recipient, data, message.sender.starts_with("revision:")],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn pending_messages(&self, id: &str) -> Result<(i64, Vec<AgentMessage>)> {
+        let conn = self.reader()?;
+        let mut stmt = conn.prepare("SELECT seq, data FROM agent_messages WHERE recipient = ?1 AND delivered = 0 ORDER BY seq")?;
+        let mut rows = stmt.query([id])?;
+        let mut through = 0;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next()? {
+            through = row.get(0)?;
+            messages.push(serde_json::from_str(&row.get::<_, String>(1)?).map_err(Error::codec)?);
+        }
+        Ok((through, messages))
+    }
+
+    /// Count branches of the same conversation together, even if two recipients wake at once.
+    pub(crate) fn reserve_followup(&self, chains: &[String]) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for chain in chains {
+            if tx.execute("INSERT INTO agent_turns (chain, turns) VALUES (?1, 1)
+                ON CONFLICT(chain) DO UPDATE SET turns = turns + 1 WHERE turns < 5", [chain])? == 0 {
+                return Ok(false);
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub(crate) fn load_mail(&self, thread: &mut crate::assistant::Thread) -> Result<()> {
+        let conn = self.reader()?;
+        let mut stmt = conn.prepare("SELECT seq, delivered, data FROM agent_messages WHERE sender = ?1 OR recipient = ?1 ORDER BY seq")?;
+        let mut rows = stmt.query([&thread.id])?;
+        thread.agent_messages.clear();
+        thread.pending_mail = 0;
+        while let Some(row) = rows.next()? {
+            let message: AgentMessage = serde_json::from_str(&row.get::<_, String>(2)?).map_err(Error::codec)?;
+            if message.recipient == thread.id && !row.get::<_, bool>(1)? { thread.pending_mail = row.get(0)?; }
+            thread.agent_messages.push(message);
+        }
+        Ok(())
+    }
+
+    pub fn put_assistant_thread(&self, thread: &crate::assistant::Thread) -> Result<()> {
+        self.save_turn(thread, 0)
+    }
+
+    /// Acknowledge only the batch this turn saw, atomically with its answer.
+    pub(crate) fn save_turn(&self, thread: &crate::assistant::Thread, through: i64) -> Result<()> {
+        let data = serde_json::to_string(thread).map_err(Error::codec)?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT OR REPLACE INTO assistant_threads (id, repo, data) VALUES (?1, ?2, ?3)",
             params![thread.id, thread.repo, data],
         )?;
+        if through > 0 {
+            tx.execute("UPDATE agent_messages SET delivered = 1 WHERE recipient = ?1 AND seq <= ?2", params![thread.id, through])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

@@ -108,6 +108,80 @@ Diffs, highlighting and symbol indexes are **precomputed per SHA in Rust**, cach
   - **Panel**: a quiet line above the question box — "Context: framework-1.x · framework-2.x" — each name with "(downloading…)" or "(unavailable)", its `repo @ ref`, commit or error in its tooltip, and a × that forgets it (the assistant has to ask again). Only the assistant sees these repositories: usages, repo search and the file view stay in the reviewed repo.
 - **Expired/missing sign-in**: the failed turn offers "Sign in again", which runs `claude auth login` / `codex login` in the background (the CLI's own browser launch suppressed with `BROWSER=true`), opens the sign-in page it prints in the default browser, and once the CLI reports success offers "Ask again". A thread whose first turn failed keeps its review context and starts a fresh CLI session when asked again.
 
+## Review walkthrough (in progress)
+
+The reviewer starts a guided review of the selected net diff, chooses which parts to read and decides what to send. The following changes to comments and agent communication apply to the **regular Assistant too**, superseding its full chat cards and draft editing rules above. Neither feature requires an active walkthrough.
+
+**Current implementation:** The detachable panel checks file coverage, opens independent conversations and prepares blocks in the background. Each block remembers its last location (whole file or base/head line range) and review decision for the same range and head. Both panels support immediate drafts, inline proposals for new comments and agent messages. The planner can propose regrouping or cite a reviewer request. Started walkthrough agents automatically assess queued messages and new head notifications with changed paths, up to five follow-ups per chain. Pause agents holds new automatic work while running turns finish. Regular Assistant chats receive messages on their next manual turn. Loading a new head currently requires a new plan. The remaining requirements below describe the target behavior, including delta inspection, incremental reloads, archived plans and shared findings.
+
+### Start and resume
+
+- **Walkthrough** in the Assistant panel (with reviewed/total when started), `⇧W` (`w` still toggles whitespace) or `> Walkthrough` opens the last block or overview. First use starts planning immediately, without a picker. One active walkthrough per repository and ordered sequence of PR numbers: #13 alone and #12–15 have independent plans and share the stack's drafts. Head SHAs version the content, not the identity.
+- The two panels share tabs when docked. Each can pop out and dock independently, with the Assistant's window memory and main-window jumps. On range changes follow the new range, showing **Start walkthrough** if none exists. Merely switching views never starts one. `a` still targets Assistant; `⇧W` attaches selected code to the next block question (planner on the overview), with the same preview and removal as Assistant.
+- Closing a panel or switching stacks leaves work running against its original range. Show progress in the inbox. Persist the plan, anchors, order, last location, discussions and CLI sessions, review marks, messages, findings, proposals and pending decisions locally. Offline, cached work stays readable. After an app restart offer **Interrupted · Resume** for unfinished work; never restart paid turns on launch.
+- **Regenerate walkthrough** requires confirmation. Archive the old plan, discussions and open proposals in read-only History. Retire its queued work and reject late writes. Keep drafts; the new planner sees them.
+
+### Plan the whole change before reviewing any block
+
+- The planner identifies the intended behavior from the PRs and available issue discussion, citing the source and flagging missing evidence. Prefer the reviewer's latest analysis over bot triage. Partition the full net diff by conceptual change, independent of commits, viewed marks, checkpoint view and filters. Include deletions, tests and leftover code. Review administration code like all other code; no click-throughs or test-data setup.
+- The overview shows the goal and issue link when known, progress, and a recommended reading order. Each block has a stable identity independent of position, a title, one or two sentences of scope, status, file count and ordered anchors (path, side and line range, or whole file). One file can contribute to several blocks. WispyDiff compares the plan with the changed files itself: show every missing file under **Unassigned** and every deliberate exclusion under **Excluded** with a reason. Both are inspectable and can be reassigned.
+- Search titles and paths, filter **All / Remaining / Needs attention**, and jump from a file's context menu to any covering block. The planner chat answers cross-block questions and handles splits, merges and reassignments. No manual plan editor. Cross-links need no approval. Agent-initiated structural changes show the proposed change and reason with **Apply / Dismiss**. An explicit reviewer instruction, even when relayed by another agent, counts as approval for exactly that change. Preserve prior discussions and review history through regrouping; a new grouping cannot silently earn a reviewed mark.
+- After the first successful plan, stay on the overview and prepare block 1 in the background. Opening a block prepares its immediate successor in plan order, without wrapping or chaining further. Each block gets one session with the goal, whole plan, block assignment and queued messages. Opening a running block joins its stream. **Prepare all** schedules remaining unstarted blocks. Preparing does not mark anything read, and restoring a saved view starts no work.
+
+### Read a block in the main diff
+
+- Opening a block temporarily scopes the file list and diff to its files in reading order and jumps to its first anchor. Keep the complete file diffs available with unrelated hunks folded individually. A removable **Block · title ×** chip clears the scope without leaving the discussion. Switching blocks applies the next scope; leaving restores the prior view, including filters and reading position.
+- Show linked production anchors first, tests grouped separately unless central to the point. Explain the gap, then the mechanism (including removed safeguards, at most 200 words), then numbered observations with precise references, evidence and recommendations. Verify against primary sources and reachable paths. Distinguish introduced problems, widened exposure, pre-existing issues, mitigations and cleared suspicions. Keep the explanation above the continuing Assistant-style discussion. Links to other blocks open them directly.
+- Ordered **locations** let the reviewer step through highlighted ranges. Links and location steps participate in back/forward history. Streaming, background messages and completed analyses never move the reader's diff.
+- In the focused panel outside inputs, `j`/`k` select an overview entry, Enter opens it, Esc returns from a block to the overview. `⌥↓/↑` step through locations, `⌘↓/↑` move between blocks, `⌘Enter` marks reviewed and advances. Respect input and overlay bindings, including the existing save and submit shortcuts. Include these bindings in shortcut help with platform labels.
+
+| State | Meaning |
+|---|---|
+| Not started / Preparing | No analysis yet / first analysis running |
+| Ready | Prepared in the background, not yet opened |
+| In progress | Opened for review, with no decision yet |
+| Reviewed / Skipped | Explicit reviewer decisions, counted separately |
+| Changed | Previously reviewed content needs another look after reload |
+
+- **Mark reviewed** stays on the block. **Mark reviewed & next** wraps forward to the next undecided block, skipping reviewed and skipped blocks. Reopening a discussion preserves decisions. A new finding alone adds **New finding since review** until acknowledged, without clearing Reviewed. Busy, interrupted and error indicators are independent of review decisions.
+- **Mark covered files as viewed** is opt-in and remembered. Mark a file only when every covering block is reviewed (skipped does not count), using existing viewed-mark safeguards. File marks never complete blocks.
+- When all blocks are reviewed or skipped, show findings, drafts, pending suggestions, skipped and uncovered changes. Optionally generate a summary per PR and offer to copy it to the submit sheet. Never pick a verdict or submit automatically. The sheet remains usable throughout.
+
+### Comment decisions happen in the diff
+
+- Verified defects and explicit requests go straight to `add_draft_comment` during the turn. For uncertain feedback, improvements and questions use `suggest_draft_comment` with the same anchor, body, optional PR and routing as add. A question from the reviewer prompts investigation, not consent. Agreement to comment creates a draft immediately. Never defer findings to the closing summary.
+- Show one compact clickable chat row per action (status, path, lines and PR where needed), **no comment body**, including existing Assistant actions. Clicking reveals and flashes the full card in the main diff, opening the target PR, folded file or hidden hunk as needed, even from a detached panel. A removed target shows its outcome instead of jumping to an unrelated line. Keep failures actionable.
+- The distinct inline proposal offers **Add draft** (one click), **Edit** (prefilled composer, save accepts) and **Dismiss**. Update chat and diff together. Accept once, even on repeated clicks. Only acceptance creates a draft. Pending suggestions never count as drafts or enter a submission. The sheet links to outstanding proposals and flags possibly obsolete drafts without blocking submission. Unresolved proposals survive submit. Report decisions on the next turn without waking the agent.
+- Share findings across the walkthrough, including evidence, origin, draft/proposal links and dismissed or withdrawn outcomes. Check existing stack drafts too. Coalesce exact duplicate submissions atomically for the same target and text; agents link related evidence rather than duplicating feedback. Do not re-propose dismissed findings without new evidence.
+- Agents can correct or withdraw their own untouched automatic drafts and pending proposals, showing the reason in chat. For reviewer-written, reviewer-edited, explicitly accepted or other agents' drafts, only propose edits/deletions for the reviewer to apply or dismiss. Preserve ownership and existing stale-write checks even after listing again. A withdrawn observation remains in history.
+
+### Agent tools and turn scheduling
+
+Use the existing turn-scoped Wispy MCP server for both CLIs. Bind caller, stack, range and reviewed revision to the turn. The following are the planned operations in addition to the existing diff and draft tools:
+
+| Tool | Contract |
+|---|---|
+| `list_agents`, `read_conversation` | Discover roles, scopes and status; read a selected history. Default to this walkthrough and regular chats for this range. Allow explicit lookup elsewhere in this stack only. |
+| `send_message` | Address an agent by stable ID with text, intent (`information`, `suggestion`, `user_request`) and, for delegated requests, the original message ID. Return delivery/queue status immediately. |
+| `set_plan`, `propose_plan_change` | Planner publishes initial coverage or a revision, or requests a structural decision against the current plan. Block agents send regrouping requests to the planner. |
+| `set_locations` | Publish the block's ordered, validated diff stops without scrolling. |
+| `list_findings`, `update_finding` | Read shared findings, attach evidence and record changed assessments, including attention on a reviewed block. Draft mutations still go through draft tools. |
+| `suggest_draft_comment`, `propose_draft_change` | Return a local proposal reference for a new comment or a proposed edit/removal of a specific draft version. |
+| `inspect_delta`, `recommend_reload` | Inspect a pending revision without switching the checkout; attach a reason to the shared reload decision for that revision. |
+
+- WispyDiff checks that a delegated request references a real reviewer message in the originating conversation and passes the original text along. The recipient checks the requested action against that text. A flag alone grants no authority. Missing, ambiguous or broader instructions require a proposal. A direct “move this migration to block 1” needs no second confirmation; “might these belong together?” does.
+- Any started agent can message another directly, including regular Assistant chats. No unsolicited broadcast to regular chats. Show compact expandable sent/received entries linking to the peer and a chronological walkthrough Activity view. Agents cannot spawn arbitrary sessions. The planner defines blocks; the reviewer starts regular conversations.
+- Wake idle recipients asynchronously, batch messages for busy recipients into the next turn, and queue for never-started blocks until first preparation. Prioritize reviewer input. Allow five autonomous follow-up turns per causal chain across agents, then hold messages for manual continuation. **Pause agents** suspends automatic work across the walkthrough. Limit concurrent walkthrough turns globally (default three, configurable); reserve an independent regular Assistant slot.
+- Separate global planner and block agent/model/effort defaults inherit Assistant settings initially. Keep the CLI per session and allow model and effort changes. Shared conversation and comment language preferences override automatic language selection. Load optional local Markdown instructions (including a skill file) directly for either CLI and allow repository guidance via `.wispy.toml`. Role and app rules take precedence over conflicting skill workflow. Keep the existing read-only checkout and tool boundaries.
+- Isolate errors to the affected session with Retry and existing sign-in recovery. If resume fails, offer a fresh session with discussion and findings restored. Other work and successful draft operations survive.
+
+### Agents assess new commits before the reviewer reloads
+
+1. On detecting a new revision, notify the planner and every started block once, including commit and changed-file information. Queue context for unstarted blocks. Agents inspect the delta for indirect effects too. Refresh also sends new GitHub review comments to relevant agents without requiring a code reload.
+2. Keep the loaded diff and agent checkouts fixed. Combine recommendations for the same revision into one decision with reasons and **Load latest / Later / View changes**. If no impact is found, show the planner's assessment quietly beside the existing refresh affordance. No agent can reload on the reviewer's behalf.
+3. **Load latest** uses normal draft remapping and invalidates old turns' writes. Mark the plan stale. Update it immediately if visible, otherwise on next open, keeping the old plan readable. Compare against the prior plan, retain unaffected progress and conversations, flag affected reviewed blocks as Changed and add new scope. Distinguish revision updates from discretionary regrouping, which still needs consent.
+4. Reassess affected findings. Withdraw obsolete pending proposals and eligible automatic drafts with an explanation. Flag protected drafts and propose removal. Never silently discard a reviewer decision.
+
 ## Testing
 - **Rust core**: tests against real throwaway git repos and a fake local GitHub HTTP server. Services under test are constructed directly in each test, never via factory methods.
 - **UI tests**: the real app root mounted headless (GPUI's test platform, no display), against a fake GitHub server per test and fake assistant CLIs, driven by real keystrokes and clicks.
@@ -124,3 +198,4 @@ Diffs, highlighting and symbol indexes are **precomputed per SHA in Rust**, cach
 6. Viewed marks, checkpoints, since-checkpoint interdiffs
 7. Code intelligence
 8. Assistant
+9. Review walkthrough and shared agent tools (planned)

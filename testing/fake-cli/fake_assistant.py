@@ -34,6 +34,39 @@ def main(provider):
         answer = comments(provider, args, prompt, question.endswith(":wait"))
     if question == "revise":
         answer = revise(provider, args)
+    if question == "Plan this walkthrough.":
+        files = changed_files(prompt)
+        split = max(1, len(files) // 2)
+        blocks = [{"title": "First part", "description": "Check the **initial changes** against [the issue](https://example.test/issues/42).", "files": files[:split]}]
+        if files[split:]:
+            blocks.append({"title": "Second part", "description": "Check the remaining changes.", "files": files[split:]})
+        tools = Tools(provider, args)
+        _, diff = tools.call("file_diff", {"path": files[0]})
+        for start, count in hunks(diff):
+            if count > 1:
+                blocks[0]["files"][:1] = [
+                    {"path": files[0], "side": "RIGHT", "start_line": start, "end_line": start + 1},
+                    {"path": files[0], "side": "RIGHT", "start_line": start + 1, "end_line": start + 1},
+                ]
+                break
+        tools.call("set_plan", {
+            "goal": "[Issue #42](https://example.test/issues/42) requests **capacity checks**. Review the `warehouse` changes.",
+            "blocks": blocks,
+            "excluded": [],
+        })
+        answer = "Plan ready."
+    if question == "Review this block.":
+        Tools(provider, args).call("suggest_draft_comment", {
+            "path": changed_files(prompt)[-1], "body": "Check this edge case.",
+        })
+        answer = "Review ready."
+    if "Automatic follow-up, no new reviewer instruction." in prompt:
+        mail = json.loads(prompt.splitlines()[0].split(": ", 1)[1])
+        answer = f"Assessed {len(mail)} updates."
+        if mail[0]["text"] == "relay":
+            Tools(provider, args).call("send_message", {
+                "agent_id": mail[0]["sender"], "text": "relay", "intent": "information",
+            })
     if question.startswith("say:"):
         answer = question[len("say:"):].replace("\\n", "\n")
 

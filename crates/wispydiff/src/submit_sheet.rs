@@ -970,7 +970,7 @@ impl Render for SubmitSheet {
         let guides = self.plan.as_ref().map_or_else(Vec::new, |pl| guides(pl.prs.len(), |i| pl.prs[i].parent));
         let prs: Vec<AnyElement> = guides.into_iter().enumerate().map(|(i, guide)| self.render_pr(i, guide, cx)).collect();
         let submit_label = self.submit_label(cx);
-        let _ = &self.session;
+        let suggestions = self.session.read(cx).drafts.iter().filter(|d| d.draft.status == DraftStatus::Suggested).count();
         floating(820., cx)
             .max_h(gpui_kit::relative(0.76))
             .key_context("SubmitSheet")
@@ -1038,6 +1038,12 @@ impl Render for SubmitSheet {
                         }
                     }))),
             )
+            .when(suggestions > 0, |d| {
+                let noun = if suggestions == 1 { "suggestion" } else { "suggestions" };
+                d.child(div().px(u(16.)).py(u(8.)).text_size(u(12.)).text_color(p.fg_muted).child(format!(
+                    "{suggestions} pending {noun} will stay in the diff and won’t be submitted."
+                )))
+            })
             .when_some(self.error.clone(), |d, error| {
                 d.child(
                     div()
