@@ -707,13 +707,7 @@ impl WispyApp {
         header
             .when(showing, |d| {
                 let label = if drafts > 0 { format!("Submit review · {drafts}") } else { "Submit review".into() };
-                d.child(button("Walkthrough", false, cx).id("walkthrough-button").flex_none()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(diff) = &this.diff {
-                            diff.update(cx, |d, cx| d.open_walkthrough(window, cx));
-                        }
-                    })).test_support())
-                .child(
+                d.child(
                     button(label, true, cx)
                         .id("review-button")
                         .flex_none()

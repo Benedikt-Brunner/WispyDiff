@@ -12,10 +12,18 @@ pub(super) struct Walk {
     reviewed: HashSet<String>,
     skipped: HashSet<String>,
     preparing: HashSet<usize>,
+    pub(super) background: HashMap<String, Pending>,
     queue: std::collections::VecDeque<usize>,
 }
 
 const PLACEMENT: &str = "walkthrough.placement";
+
+// List rows open the block, so keep link labels but leave interactive links to the detail view.
+fn preview(text: &str) -> String {
+    ::markdown::to_mdast(text, &::markdown::ParseOptions::gfm())
+        .map(|node| node.to_string().replace('\n', " "))
+        .unwrap_or_else(|_| text.to_owned())
+}
 
 impl DiffViewer {
     pub(crate) fn open_walkthrough(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -44,6 +52,7 @@ impl DiffViewer {
                     reviewed: HashSet::new(),
                     skipped: HashSet::new(),
                     preparing: HashSet::new(),
+                    background: HashMap::new(),
                     queue: Default::default(),
                 });
                 p
@@ -128,6 +137,16 @@ impl AssistantPanel {
         self.threads.iter().find(|t| t.id == *id)
     }
 
+    pub(super) fn active_block_id(&self) -> Option<&str> {
+        let WalkthroughRole::Block { index, .. } = &self.walk.as_ref()?.role else { return None };
+        Some(&self.planner()?.block_ids[*index])
+    }
+
+    fn unstarted(&self, index: usize) -> bool {
+        let id = &self.planner().unwrap().block_ids[index];
+        self.block_thread(index).is_none() && !self.walk.as_ref().unwrap().background.contains_key(id)
+    }
+
     fn decide_change(&mut self, apply: bool, cx: &mut Context<Self>) {
         if self.planner_busy() || self.pending.is_some() { return; }
         let Some(planner) = self.planner() else { return };
@@ -153,7 +172,7 @@ impl AssistantPanel {
 
     fn prepare_all(&mut self, cx: &mut Context<Self>) {
         let Some(plan) = self.planner().and_then(|t| t.plan.as_ref()) else { return };
-        let remaining = (0..plan.blocks.len()).filter(|&i| self.block_thread(i).is_none()).collect();
+        let remaining = (0..plan.blocks.len()).filter(|&i| self.unstarted(i)).collect();
         self.walk.as_mut().unwrap().queue = remaining;
         self.prepare_next(cx);
     }
@@ -241,7 +260,10 @@ impl AssistantPanel {
     }
 
     pub(super) fn walk_overview(&mut self, cx: &mut Context<Self>) {
-        if self.pending.is_some() { return; }
+        if let Some(pending) = self.pending.take() {
+            let block = self.active_block_id().expect("returning from a block").to_owned();
+            self.walk.as_mut().unwrap().background.insert(block, pending);
+        }
         let Some(planner) = self.planner() else { return };
         let id = planner.id.clone();
         settings::set(cx, &format!("walkthrough.{id}.block"), None::<usize>);
@@ -271,6 +293,7 @@ impl AssistantPanel {
         let Some(plan) = &planner.plan else { return };
         let Some(block) = plan.blocks.get(index) else { return };
         let role = WalkthroughRole::Block { plan: plan.clone(), index };
+        let block_id = planner.block_ids[index].clone();
         let id = self.block_thread(index).map(|t| t.id.clone());
         if !start && id.is_none() { return; }
         cx.emit(AssistantPanelEvent::ScopeBlock(Some((block.title.clone(), block.files.clone()))));
@@ -280,8 +303,9 @@ impl AssistantPanel {
         let walk = self.walk.as_mut().unwrap();
         walk.selected = index;
         walk.role = role;
+        self.pending = walk.background.remove(&block_id);
         self.show_thread(id, cx);
-        if self.active.is_none() { self.begin_review("Review this block.", cx); }
+        if self.active.is_none() && self.pending.is_none() { self.begin_review("Review this block.", cx); }
     }
 
     pub(super) fn finish_block(&mut self, skip: bool, advance: bool, cx: &mut Context<Self>) {
@@ -311,20 +335,21 @@ impl AssistantPanel {
         match &self.walk.as_ref().unwrap().role {
             WalkthroughRole::Planner => header.child(div().font_weight(FontWeight::SEMIBOLD).child("Walkthrough")).child(self.view_label.clone()),
             WalkthroughRole::Block { index, plan } => header
-                .when(self.pending.is_none(), |d| d.child(button("‹ All blocks", false, cx).id("walkthrough-overview")
-                    .on_click(cx.listener(|this, _, _, cx| this.walk_overview(cx))).test_support()))
+                .child(button("‹ All blocks", false, cx).id("walkthrough-overview")
+                    .on_click(cx.listener(|this, _, _, cx| this.walk_overview(cx))).test_support())
                 .child(format!("Block {} of {}", index + 1, plan.blocks.len())),
         }.into_any_element()
     }
 
-    pub(super) fn walk_controls(&self, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn walk_controls(&self, opts: &RenderOptions, cx: &Context<Self>) -> AnyElement {
         let walk = self.walk.as_ref().unwrap();
         let p = palette(cx).clone();
         let section = div().w_full().flex().flex_col().p(u(12.)).gap(u(8.)).border_b_1().border_color(p.border);
         if let WalkthroughRole::Block { plan, index } = &walk.role {
             let block = &plan.blocks[*index];
-            return section.child(div().font_weight(FontWeight::SEMIBOLD).child(block.title.clone()))
-                .child(div().text_color(p.fg_muted).child(block.description.clone()))
+            return section.child(div().font_weight(FontWeight::SEMIBOLD).child(preview(&block.title)))
+                .child(div().id("block-description").max_h(u(160.)).overflow_y_scroll()
+                    .child(crate::markdown::markdown("block-scope", &block.description, false, opts)))
                 .when(self.pending.is_none(), |d| d.child(div().flex().flex_wrap().gap(u(6.))
                     .child(button("Reviewed & next", true, cx).id("walkthrough-reviewed").on_click(cx.listener(|this, _, _, cx| this.finish_block(false, true, cx))).test_support())
                     .child(button(if self.active.as_ref().is_some_and(|id| walk.reviewed.contains(id)) { "✓ Reviewed" } else { "Mark reviewed" }, false, cx).id("walkthrough-stay").on_click(cx.listener(|this, _, _, cx| this.finish_block(false, false, cx))).test_support())
@@ -347,18 +372,19 @@ impl AssistantPanel {
         let ids = &self.planner().unwrap().block_ids;
         let reviewed = ids.iter().filter(|id| walk.reviewed.contains(*id)).count();
         let skipped = ids.iter().filter(|id| walk.skipped.contains(*id)).count();
-        section.child(plan.goal.clone())
+        section.child(div().id("walkthrough-goal").max_h(u(200.)).overflow_y_scroll()
+            .child(crate::markdown::markdown("plan-goal", &plan.goal, false, opts)))
             .child(div().text_size(u(12.)).text_color(p.fg_muted).child(format!("{reviewed} / {count} reviewed · {skipped} skipped · {} excluded", plan.excluded.len())))
             .child(list)
             .when_some(self.planner().and_then(|t| t.plan_change.as_ref()), |d, change| {
                 d.child(div().text_color(p.accent).child(format!("Proposed change · {} blocks", change.plan.blocks.len())))
-                    .child(change.reason.clone())
+                    .child(crate::markdown::markdown("plan-change-reason", &change.reason, false, opts))
                     .when(self.pending.is_none() && !self.planner_busy(), |d| d.child(div().flex().gap(u(6.))
                         .child(button("Apply", true, cx).id("apply-plan").on_click(cx.listener(|this, _, _, cx| this.decide_change(true, cx))).test_support())
                         .child(button("Dismiss", false, cx).id("dismiss-plan").on_click(cx.listener(|this, _, _, cx| this.decide_change(false, cx))).test_support())))
             })
             .when(!walk.preparing.is_empty(), |d| d.child(div().text_color(p.fg_muted).child(format!("Preparing {} blocks…", walk.preparing.len() + walk.queue.len()))))
-            .when(self.pending.is_none() && !self.planner_busy() && (0..count).any(|i| self.block_thread(i).is_none()), |d| {
+            .when(self.pending.is_none() && !self.planner_busy() && (0..count).any(|i| self.unstarted(i)), |d| {
                 d.child(button("Prepare all", false, cx).id("walkthrough-prepare").on_click(cx.listener(|this, _, _, cx| this.prepare_all(cx))).test_support())
             }).into_any_element()
     }
@@ -369,6 +395,7 @@ impl AssistantPanel {
         let block = &plan.blocks[i];
         let preparing = walk.preparing.contains(&i);
         let id = &self.planner().unwrap().block_ids[i];
+        let running = walk.background.contains_key(id);
         let mark = if walk.reviewed.contains(id) { "✓" } else if walk.skipped.contains(id) { "–" }
             else if preparing { "…" } else if let Some(t) = self.block_thread(i) {
                 if t.messages.last().is_some_and(|m| m.error) { "!" } else { "●" }
@@ -379,9 +406,9 @@ impl AssistantPanel {
             .when(self.pending.is_none() && !preparing, |d| d.cursor_pointer().hover(|d| d.bg(p.bg_elevated)).on_click(cx.listener(move |this, _, _, cx| this.walk_block(i, true, cx))))
             .child(div().flex().items_center().gap(u(6.))
                 .child(div().text_color(p.accent).child(mark))
-                .child(div().flex_1().min_w(px(0.)).text_ellipsis().font_weight(FontWeight::SEMIBOLD).child(format!("{}. {}", i + 1, block.title)))
-                .child(div().text_size(u(11.)).text_color(p.fg_muted).child(format!("{} files", block.files.len()))))
-            .child(div().text_size(u(12.)).text_color(p.fg_muted).text_ellipsis().child(block.description.clone()))
+                .child(div().flex_1().min_w(px(0.)).text_ellipsis().font_weight(FontWeight::SEMIBOLD).child(format!("{}. {}", i + 1, preview(&block.title))))
+                .child(div().text_size(u(11.)).text_color(p.fg_muted).child(if running { "Running…".into() } else { format!("{} files", block.files.len()) })))
+            .child(div().text_size(u(12.)).text_color(p.fg_muted).text_ellipsis().child(preview(&block.description)))
             .test_support().into_any_element()
     }
 }

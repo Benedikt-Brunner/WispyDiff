@@ -37,11 +37,11 @@ def main(provider):
     if question == "Plan this walkthrough.":
         files = changed_files(prompt)
         split = max(1, len(files) // 2)
-        blocks = [{"title": "First part", "description": "Check the initial changes.", "files": files[:split]}]
+        blocks = [{"title": "First part", "description": "Check the **initial changes** against [the issue](https://example.test/issues/42).", "files": files[:split]}]
         if files[split:]:
             blocks.append({"title": "Second part", "description": "Check the remaining changes.", "files": files[split:]})
         Tools(provider, args).call("set_plan", {
-            "goal": "Review the change in two parts." if len(blocks) == 2 else "Review the change.",
+            "goal": "[Issue #42](https://example.test/issues/42) requests **capacity checks**. Review the `warehouse` changes.",
             "blocks": blocks,
             "excluded": [],
         })
