@@ -40,7 +40,16 @@ def main(provider):
         blocks = [{"title": "First part", "description": "Check the **initial changes** against [the issue](https://example.test/issues/42).", "files": files[:split]}]
         if files[split:]:
             blocks.append({"title": "Second part", "description": "Check the remaining changes.", "files": files[split:]})
-        Tools(provider, args).call("set_plan", {
+        tools = Tools(provider, args)
+        _, diff = tools.call("file_diff", {"path": files[0]})
+        for start, count in hunks(diff):
+            if count > 1:
+                blocks[0]["files"][:1] = [
+                    {"path": files[0], "side": "RIGHT", "start_line": start, "end_line": start + 1},
+                    {"path": files[0], "side": "RIGHT", "start_line": start + 1, "end_line": start + 1},
+                ]
+                break
+        tools.call("set_plan", {
             "goal": "[Issue #42](https://example.test/issues/42) requests **capacity checks**. Review the `warehouse` changes.",
             "blocks": blocks,
             "excluded": [],

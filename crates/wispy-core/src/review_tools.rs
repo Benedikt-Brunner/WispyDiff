@@ -425,15 +425,23 @@ impl<'a> ReviewTools<'a> {
             }
         }
         let view = self.view()?;
-        let changed: BTreeSet<_> = view.summary.files.iter().map(|f| f.path.as_str()).collect();
-        let mut missing = changed.clone();
+        let changed: std::collections::HashMap<_, _> = view.summary.files.iter().map(|f| (f.path.as_str(), f)).collect();
+        let mut missing: BTreeSet<_> = changed.keys().copied().collect();
         for block in &plan.blocks {
             let mut seen = HashSet::new();
-            for path in &block.files {
-                if path.trim().is_empty() || !changed.contains(path.as_str()) || !seen.insert(path) {
-                    return Err(format!("expected a unique changed path in `{}`, got `{path}`", block.title));
+            for location in &block.files {
+                let path = location.path();
+                let Some(file) = changed.get(path) else { return Err(format!("`{path}` isn't changed in this range")) };
+                if !seen.insert(location) {
+                    return Err(format!("duplicate location for `{path}` in `{}`", block.title));
                 }
-                missing.remove(path.as_str());
+                if let crate::assistant::WalkthroughLocation::Lines { side, start_line, end_line, .. } = location {
+                    let limit = if *side == crate::github::Side::Left { file.old_lines } else { file.new_lines };
+                    if *start_line == 0 || start_line > end_line || *end_line > limit {
+                        return Err(format!("invalid range {start_line}–{end_line}: `{path}` has {limit} lines on the {side:?} side; use a plain path for a whole file"));
+                    }
+                }
+                missing.remove(path);
             }
         }
         for path in &plan.excluded {
@@ -578,7 +586,16 @@ impl crate::mcp::Tools for ReviewTools<'_> {
                             "properties": {
                                 "title": { "type": "string" },
                                 "description": { "type": "string" },
-                                "files": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+                                "files": { "type": "array", "minItems": 1,
+                                    "description": "Ordered locations. Use a changed path for a whole file or inclusive 1-based ranges from the net diff (LEFT base, RIGHT head). A path can have several ranges.",
+                                    "items": { "oneOf": [{ "type": "string" }, {
+                                        "type": "object", "required": ["path", "side", "start_line", "end_line"],
+                                        "properties": {
+                                            "path": { "type": "string" }, "side": { "enum": ["LEFT", "RIGHT"] },
+                                            "start_line": { "type": "integer", "minimum": 1 }, "end_line": { "type": "integer", "minimum": 1 }
+                                        }
+                                    }] }
+                                }
                             },
                             "required": ["title", "description", "files"]
                         } },

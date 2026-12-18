@@ -1,6 +1,7 @@
 //! A range's walkthrough uses the same streaming chat, model picker and review tools as Assistant.
 use super::*;
-use wispy_core::assistant::{WalkthroughPlan, WalkthroughRole};
+use wispy_core::assistant::{WalkthroughBlock, WalkthroughLocation, WalkthroughPlan, WalkthroughRole};
+use wispy_core::github::Side;
 
 pub(super) struct Walk {
     pub(super) role: WalkthroughRole,
@@ -8,6 +9,7 @@ pub(super) struct Walk {
     loading: bool,
     start: bool,
     selected: usize,
+    location: usize,
     scroll: gpui_kit::UniformListScrollHandle,
     reviewed: HashSet<String>,
     skipped: HashSet<String>,
@@ -18,6 +20,10 @@ pub(super) struct Walk {
 }
 
 const PLACEMENT: &str = "walkthrough.placement";
+
+fn scope(block: &WalkthroughBlock) -> (String, Vec<String>) {
+    (block.title.clone(), block.files.iter().map(|l| l.path().to_owned()).collect())
+}
 
 // List rows open the block, so keep link labels but leave interactive links to the detail view.
 fn preview(text: &str) -> String {
@@ -49,6 +55,7 @@ impl DiffViewer {
                     loading: true,
                     start,
                     selected: 0,
+                    location: 0,
                     scroll: gpui_kit::UniformListScrollHandle::new(),
                     reviewed: HashSet::new(),
                     skipped: HashSet::new(),
@@ -84,6 +91,23 @@ impl DiffViewer {
                 AssistantPanelEvent::OpenRef(r) => this.open_ref(r.clone(), window, cx),
                 AssistantPanelEvent::OpenComment(id) => this.open_comment(id, cx),
                 AssistantPanelEvent::ScopeBlock(block) => this.scope_block(block.clone(), cx),
+                AssistantPanelEvent::WalkLocation(location) => {
+                    let Some(file) = this.view.summary.files.iter().position(|f| f.path == location.path()) else { return };
+                    this.remember(cx);
+                    this.file_view = None;
+                    if this.built.segments[file].mode == super::super::Mode::Hidden {
+                        if let Some(WalkthroughRole::Block { plan, index }) = panel.read(cx).walk.as_ref().map(|w| &w.role) {
+                            this.scope_block(Some(scope(&plan.blocks[*index])), cx);
+                        }
+                    }
+                    match location {
+                        WalkthroughLocation::File(_) => {
+                            this.flash = None;
+                            this.go_to_file(file, true, cx);
+                        }
+                        WalkthroughLocation::Lines { side, start_line, end_line, .. } => this.jump_to_range(file, *side, *start_line, *end_line, cx),
+                    }
+                }
                 AssistantPanelEvent::SwitchPanel => this.open_assistant(None, window, cx),
                 AssistantPanelEvent::DraftsChanged => this.session.update(cx, |s, cx| s.refresh_drafts(cx)),
                 AssistantPanelEvent::Resized => {}
@@ -106,7 +130,8 @@ impl DiffViewer {
                 p.start_walk(cx);
                 if let Some(WalkthroughRole::Block { index, plan }) = p.walk.as_ref().map(|w| &w.role) {
                     let block = &plan.blocks[*index];
-                    cx.emit(AssistantPanelEvent::ScopeBlock(Some((block.title.clone(), block.files.clone()))));
+                    cx.emit(AssistantPanelEvent::ScopeBlock(Some(scope(block))));
+                    p.step_location(0, cx);
                 }
             }
             if !detached {
@@ -288,19 +313,36 @@ impl AssistantPanel {
         let block_id = planner.block_ids[index].clone();
         let id = self.block_thread(index).map(|t| t.id.clone());
         if !start && id.is_none() { return; }
-        cx.emit(AssistantPanelEvent::ScopeBlock(Some((block.title.clone(), block.files.clone()))));
+        cx.emit(AssistantPanelEvent::ScopeBlock(Some(scope(block))));
         let key = format!("walkthrough.{}", planner.id);
+        let location = settings::get::<usize>(cx, &format!("walkthrough.{block_id}.location")).unwrap_or(0).min(block.files.len() - 1);
         self.leave_block();
         let walk = self.walk.as_mut().unwrap();
         if start { settings::set(cx, &format!("{key}.block"), index); }
         if walk.opened.insert(block_id.clone()) { settings::set(cx, &format!("{key}.opened"), &walk.opened); }
         walk.queue.retain(|i| *i != index);
         walk.selected = index;
+        walk.location = location;
         walk.role = role;
         self.pending = walk.background.remove(&block_id);
         self.show_thread(id, cx);
+        self.step_location(0, cx);
         if self.active.is_none() && self.pending.is_none() { self.begin_review("Review this block.", cx); }
         if start { self.prepare_ahead(index + 1, cx); }
+    }
+
+    pub(super) fn step_location(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let walk = self.walk.as_mut().unwrap();
+        let WalkthroughRole::Block { plan, index } = &walk.role else { return };
+        let Some(next) = walk.location.checked_add_signed(delta) else { return };
+        let Some(location) = plan.blocks[*index].files.get(next) else { return };
+        walk.location = next;
+        cx.emit(AssistantPanelEvent::WalkLocation(location.clone()));
+        if delta != 0 {
+            let id = self.active_block_id().unwrap();
+            settings::set(cx, &format!("walkthrough.{id}.location"), next);
+        }
+        cx.notify();
     }
 
     pub(super) fn finish_block(&mut self, skip: bool, advance: bool, cx: &mut Context<Self>) {
@@ -348,9 +390,28 @@ impl AssistantPanel {
                 .on_click(cx.listener(move |this, _, _, cx| this.walk_block(i, true, cx))).test_support()));
         if let WalkthroughRole::Block { plan, index } = &walk.role {
             let block = &plan.blocks[*index];
+            let location = &block.files[walk.location];
+            let name = location.path().rsplit('/').next().unwrap();
+            let label = match location {
+                WalkthroughLocation::File(_) => name.to_string(),
+                WalkthroughLocation::Lines { side, start_line, end_line, .. } => {
+                    let version = if *side == Side::Left { "base" } else { "head" };
+                    let end = if start_line == end_line { String::new() } else { format!("–{end_line}") };
+                    format!("{name}:{start_line}{end} · {version}")
+                }
+            };
             return section.child(div().font_weight(FontWeight::SEMIBOLD).child(preview(&block.title)))
                 .child(div().id("block-description").max_h(u(160.)).overflow_y_scroll()
                     .child(crate::markdown::markdown("block-scope", &block.description, false, opts)))
+                .child(div().flex().items_center().gap(u(6.)).text_size(u(12.))
+                    .child(div().text_color(p.fg_muted).child(format!("{} / {}", walk.location + 1, block.files.len())))
+                    .child(div().id("walkthrough-location").flex_1().min_w(px(0.)).text_ellipsis().cursor_pointer().text_color(p.accent)
+                        .child(label).on_click(cx.listener(|this, _, _, cx| this.step_location(0, cx))).test_support())
+                    .children([("location-previous", "↑", -1), ("location-next", "↓", 1)].into_iter().map(|(id, arrow, delta)| {
+                        let enabled = walk.location.checked_add_signed(delta).is_some_and(|i| i < block.files.len());
+                        button(arrow, false, cx).id(id).when(!enabled, |d| d.opacity(0.4).cursor_default())
+                            .when(enabled, |d| d.on_click(cx.listener(move |this, _, _, cx| this.step_location(delta, cx)))).test_support()
+                    })))
                 .when(self.pending.is_none(), |d| d.child(div().flex().flex_wrap().gap(u(6.))
                     .child(button("Reviewed & next", true, cx).id("walkthrough-reviewed").on_click(cx.listener(|this, _, _, cx| this.finish_block(false, true, cx))).test_support())
                     .child(button(if self.active.as_ref().is_some_and(|id| walk.reviewed.contains(id)) { "✓ Reviewed" } else { "Mark reviewed" }, false, cx).id("walkthrough-stay").on_click(cx.listener(|this, _, _, cx| this.finish_block(false, false, cx))).test_support())
@@ -407,7 +468,7 @@ impl AssistantPanel {
         let status = if let Some(turn) = walk.background.get(id) {
             if !turn.requests.is_empty() { "Needs access" } else if walk.preparing.contains(&i) { "Preparing…" } else { "Running…" }
         } else if thread.is_some_and(|t| t.messages.last().is_some_and(|m| m.error)) { "Error" } else { state };
-        let files = block.files.len();
+        let files = block.files.iter().map(WalkthroughLocation::path).collect::<HashSet<_>>().len();
         let unit = if files == 1 { "file" } else { "files" };
         div().id(SharedString::from(format!("walkthrough-block-{i}"))).w_full().h(u(62.)).px(u(8.)).flex().flex_col().justify_center().gap(u(4.))
             .border_t_1().border_color(p.border)

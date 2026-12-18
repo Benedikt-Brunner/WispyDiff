@@ -412,9 +412,9 @@ pub struct DiffViewer {
     pending_file: Option<(usize, usize)>,
     keep_file: Option<usize>,
     reveal_file: Option<usize>,
-    pending_jump: Option<(usize, u32, u32)>,
+    pending_jump: Option<(usize, Side, u32, u32)>,
     /// A jump to run once the layout it waited for is drawn.
-    pending_jump_now: Option<(usize, u32, u32)>,
+    pending_jump_now: Option<(usize, Side, u32, u32)>,
     pending_comment: Option<(usize, String)>,
     flash_comment: Option<String>,
 
@@ -2173,16 +2173,31 @@ impl DiffViewer {
     /// Scrolls to head line `line` of file `file` (switching it to side by side if only the full
     /// file has it) and flashes the rows up to head line `end`.
     pub fn jump_to_line(&mut self, file: usize, line: u32, end: u32, cx: &mut Context<Self>) {
-        let Ok(Some(location)) = self.backend.locate_line(self.view_id.clone(), file, line) else { return };
-        let last = if end > line { self.backend.locate_line(self.view_id.clone(), file, end).ok().flatten() } else { None };
+        self.jump_to_range(file, Side::Right, line, end, cx);
+    }
+
+    fn jump_to_range(&mut self, file: usize, side: Side, line: u32, end: u32, cx: &mut Context<Self>) {
+        let locate = |n| wispy_core::anchors::locate_line(&self.view, file, side, n);
+        let Some(location) = locate(line) else { return };
+        let last = if end > line { locate(end) } else { None };
         let segment = self.built.segments[file].clone();
         let path = self.view.summary.files[file].path.clone();
-        let shown = self.unified_offset(&self.built, file, &location, None, Some(line));
-        let needs_split = segment.mode == Mode::Collapsed || (segment.mode == Mode::Unified && shown.is_none());
-        if needs_split {
-            self.pending_jump = Some((file, line, end));
-            let to_split = shown.is_none();
+        let unified = |location: &Location, n| self.unified_offset(&self.built, file, location, None, (side == Side::Right).then_some(n));
+        let shown = unified(&location, line);
+        let tail = last.as_ref().and_then(|l| unified(l, end));
+        let to_split = (location.split.is_some() && shown.is_none()) || (last.as_ref().is_some_and(|l| l.split.is_some()) && tail.is_none());
+        let mut folds = self.shut_folds(file, cx);
+        folds.retain(|&i| {
+            let fold = &self.view.summary.files[file].folds[i];
+            location.unified.is_some_and(|from| {
+                let to = last.as_ref().and_then(|l| l.unified).unwrap_or(from);
+                from < fold.offset + fold.len && to >= fold.offset
+            })
+        });
+        if segment.mode == Mode::Collapsed || (segment.mode == Mode::Unified && (to_split || !folds.is_empty())) {
+            self.pending_jump = Some((file, side, line, end));
             self.change_layout(cx, |this, _| {
+                if !folds.is_empty() { this.open_folds.entry(file).or_default().extend(folds); }
                 this.expanded.insert(path.clone());
                 this.collapsed.remove(&path);
                 if to_split {
@@ -2192,9 +2207,7 @@ impl DiffViewer {
             return;
         }
         let offset = (if segment.mode == Mode::Split { location.split } else { shown }).unwrap_or(0);
-        let to = last
-            .and_then(|l| if segment.mode == Mode::Split { l.split } else { self.unified_offset(&self.built, file, &l, None, Some(end)) })
-            .unwrap_or(offset);
+        let to = (if segment.mode == Mode::Split { last.and_then(|l| l.split) } else { tail }).unwrap_or(offset);
         self.glide = None;
         // A third of a screen above it.
         let rows_above = ((self.list.viewport_bounds().size.height / 3.) / u_px(20., cx)).floor().max(0.) as u32;
@@ -2804,8 +2817,8 @@ impl Focusable for DiffViewer {
 
 impl Render for DiffViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some((file, line, end)) = self.pending_jump_now.take() {
-            self.jump_to_line(file, line, end, cx);
+        if let Some((file, side, line, end)) = self.pending_jump_now.take() {
+            self.jump_to_range(file, side, line, end, cx);
         }
         // Read before the list lays out: rows drawn inside it can't ask the list.
         self.frame_current = self.current();

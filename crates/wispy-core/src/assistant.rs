@@ -836,7 +836,23 @@ pub struct PlanChange {
 pub struct WalkthroughBlock {
     pub title: String,
     pub description: String,
-    pub files: Vec<String>,
+    pub files: Vec<WalkthroughLocation>,
+}
+
+/// Plain paths keep existing whole-file plans readable.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WalkthroughLocation {
+    File(String),
+    Lines { path: String, side: crate::github::Side, start_line: u32, end_line: u32 },
+}
+
+impl WalkthroughLocation {
+    pub fn path(&self) -> &str {
+        match self {
+            Self::File(path) | Self::Lines { path, .. } => path,
+        }
+    }
 }
 
 impl Thread {
@@ -852,8 +868,9 @@ impl WalkthroughRole {
             Self::Planner => Ok("You are the review walkthrough planner. Identify the intended behavior from the PRs and available issue discussion. \
                 Cite sources (link the issue if known), flag missing evidence and prefer the reviewer's latest analysis to bot triage. \
                 Check existing drafts and inspect diffs. Partition the full net change by concept, not commit or filter, including deletions, tests and leftover code. \
-                Call `set_plan` with the goal, uniquely titled blocks in reading order, one or two sentences of scope per block, and ordered whole-file paths. \
-                Assign each changed path to one or more blocks (once per block) or list it once in excluded and explain why in the overview. Correct any validation errors. \
+                Call `set_plan` with the goal, uniquely titled blocks in reading order, one or two sentences of scope per block, and ordered locations. \
+                Prefer precise ranges from `file_diff`, production before tests. Use a plain path for a whole file. \
+                Assign each changed path to one or more blocks or list it once in excluded and explain why in the overview. Correct any validation errors. \
                 Stop at the overview; don't review the blocks yet. For revisions use `propose_plan_change` unless the reviewer explicitly instructed that exact change. \
                 For an explicit instruction, call `set_plan` with the current reviewer message ID from read_conversation or the delegated original_message_id after checking original_text. Questions are not instructions.".into()),
             Self::Block { plan, index } => {

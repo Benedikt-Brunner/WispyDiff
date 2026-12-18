@@ -23,6 +23,34 @@ async fn click_element(ui: &Ui, cx: &mut TestAppContext, id: &'static str) {
 }
 
 #[gpui_kit::test]
+async fn step_through_ranges_and_resume_at_the_last_location(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    ui.focus_diff(cx);
+    ui.keys(cx, "shift-w");
+    ui.wait(cx, "plan", |cx| {
+        ui.session.read(cx).walkthrough.current().is_some_and(|p| p.read(cx).threads.iter().any(|t| t.plan.is_some()))
+    }).await;
+    ui.frame(cx);
+    ui.keys(cx, "enter");
+    let diff = ui.diff(cx);
+    let first = diff.read_with(cx, |d, _| d.flash.unwrap());
+    assert_eq!(first.file, 0);
+    assert_eq!(first.to, first.from + 1);
+    ui.keys(cx, "alt-down");
+    let next = diff.read_with(cx, |d, _| d.flash.unwrap());
+    assert_eq!((next.file, next.from, next.to), (0, first.to, first.to));
+    click_element(&ui, cx, "location-previous").await;
+    assert_eq!(diff.read_with(cx, |d, _| d.flash.unwrap().from), first.from);
+    click_element(&ui, cx, "location-next").await;
+    click_element(&ui, cx, "walkthrough-overview").await;
+    click_element(&ui, cx, "walkthrough-block-0").await;
+    assert_eq!(diff.read_with(cx, |d, _| d.flash.unwrap().from), next.from);
+    ui.close(cx).await;
+}
+
+#[gpui_kit::test]
 async fn walkthrough_advances_to_remaining_block_and_reuses_plan(cx: &mut TestAppContext) {
     let f = Fixture::new();
     let ui = Ui::mount(cx, &f);

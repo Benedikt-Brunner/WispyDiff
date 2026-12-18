@@ -39,12 +39,16 @@ fn planner_covers_the_full_range_and_blocks_review_the_saved_plan() {
     let snapshot = service.fetch(Stack { prs: vec![pull_request(1, "main", "s/1", &url), pull_request(2, "s/1", "s/2", &url)], focus: 0, forks: Vec::new() }).unwrap();
     let new = |provider| Some(NewThread { provider, model: None, effort: None, hidden: vec!["old.php".into()] });
     let replacement = json!({"title":"Replacement", "description":"Read the new code.", "files":["new.php"]});
-    let removal = json!({"title":"Removal", "description":"Compare what disappeared.", "files":["old.php", "new.php"]});
+    let removal = |side: &str, start: u32, end: u32| json!({"title":"Removal", "description":"Compare what disappeared.", "files":[
+        {"path":"old.php", "side":side, "start_line":start, "end_line":end}, "new.php"
+    ]});
     let publish = |blocks: Value, excluded: Value| json!(["set_plan", {"goal":"Replace old code", "blocks":blocks, "excluded":excluded}]);
+    let invalid = [removal("RIGHT", 1, 1), removal("LEFT", 0, 1), removal("LEFT", 2, 1), removal("LEFT", 1, 2)];
+    let removal = removal("LEFT", 1, 1);
     let valid = publish(json!([replacement, removal]), json!(["README.md"]));
     let plan: WalkthroughPlan = serde_json::from_value(valid[1].clone()).unwrap();
     let missing = publish(json!([replacement]), json!(["README.md"]));
-    let steps = json!([
+    let mut steps = json!([
         missing,
         publish(json!([]), json!([])),
         publish(json!([replacement, replacement]), json!([])),
@@ -52,13 +56,17 @@ fn planner_covers_the_full_range_and_blocks_review_the_saved_plan() {
         publish(json!([replacement, removal]), json!(["README.md", "README.md"])),
         publish(json!([replacement, removal]), json!(["README.md", "new.php"])),
         publish(json!([replacement, removal]), json!(["README.md", "other.php"])),
-        valid,
     ]);
+    for block in invalid {
+        steps.as_array_mut().unwrap().push(publish(json!([replacement, block]), json!(["README.md"])));
+    }
+    steps.as_array_mut().unwrap().push(valid.clone());
     let question = format!("tools:{steps}");
     let planner = service.ask_walkthrough(&snapshot, (0, 1), None, new(Provider::Claude), &[], &question, WalkthroughRole::Planner, |_| {}).unwrap();
     assert_eq!(planner.messages[0].text, question);
     let answer = &planner.messages[1].text;
-    assert_eq!(answer.matches("set_plan: error:").count(), 7, "{answer}");
+    assert_eq!(answer.matches("set_plan: error:").count(), 11, "{answer}");
+    assert_eq!(answer.matches("invalid range").count(), 4, "{answer}");
     assert!(answer.contains("assign or exclude: old.php"));
     assert_eq!(planner.plan.as_ref(), Some(&plan));
     assert_eq!(planner.walkthrough_head.as_ref(), Some(&snapshot.heads[1]));

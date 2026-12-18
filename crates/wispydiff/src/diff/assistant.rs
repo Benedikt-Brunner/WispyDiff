@@ -32,7 +32,7 @@ use crate::session::Session;
 use crate::settings;
 use crate::ui::{button, icon_button, link_button, palette, u};
 
-gpui_kit::actions!(assistant, [CloseAssistant, SelectNext, SelectPrevious, OpenBlock, NextBlock, PreviousBlock, ReviewNext]);
+gpui_kit::actions!(assistant, [CloseAssistant, SelectNext, SelectPrevious, OpenBlock, NextBlock, PreviousBlock, NextLocation, PreviousLocation, ReviewNext]);
 
 pub fn bind_keys(cx: &mut App) {
     let overview = Some("WalkOverview && !Input && !Overlay");
@@ -44,6 +44,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", OpenBlock, overview),
         KeyBinding::new("secondary-down", NextBlock, block),
         KeyBinding::new("secondary-up", PreviousBlock, block),
+        KeyBinding::new("alt-down", NextLocation, block),
+        KeyBinding::new("alt-up", PreviousLocation, block),
         KeyBinding::new("secondary-enter", ReviewNext, block),
     ]);
 }
@@ -96,6 +98,7 @@ pub enum AssistantPanelEvent {
     OpenRef(CodeRef),
     OpenComment(String),
     ScopeBlock(Option<(String, Vec<String>)>),
+    WalkLocation(wispy_core::assistant::WalkthroughLocation),
     SwitchPanel,
     DraftsChanged,
     Resized,
@@ -284,7 +287,7 @@ pub fn attach(viewer: &mut DiffViewer, window: &mut Window, cx: &mut Context<Dif
             this.open_ref(code_ref, window, cx);
         }
         AssistantPanelEvent::OpenComment(id) => this.open_comment(id, cx),
-        AssistantPanelEvent::ScopeBlock(_) => unreachable!("only walkthroughs select blocks"),
+        AssistantPanelEvent::ScopeBlock(_) | AssistantPanelEvent::WalkLocation(_) => unreachable!("only walkthroughs select blocks"),
         AssistantPanelEvent::SwitchPanel => this.open_walkthrough(window, cx),
         AssistantPanelEvent::DraftsChanged => this.session.update(cx, |s, cx| s.refresh_drafts(cx)),
         // New threads: the gutter markers change.
@@ -1399,6 +1402,8 @@ impl Render for AssistantPanel {
             .on_action(cx.listener(|this, _: &OpenBlock, _, cx| this.move_block(0, true, cx)))
             .on_action(cx.listener(|this, _: &NextBlock, _, cx| this.move_block(1, true, cx)))
             .on_action(cx.listener(|this, _: &PreviousBlock, _, cx| this.move_block(-1, true, cx)))
+            .on_action(cx.listener(|this, _: &NextLocation, _, cx| this.step_location(1, cx)))
+            .on_action(cx.listener(|this, _: &PreviousLocation, _, cx| this.step_location(-1, cx)))
             .on_action(cx.listener(|this, _: &ReviewNext, _, cx| this.finish_block(false, true, cx)))
             // Its own window is closed with the window's button, not Escape.
             .on_action(cx.listener(|this, _: &CloseAssistant, _, cx| {

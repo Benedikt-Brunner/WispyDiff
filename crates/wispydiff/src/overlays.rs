@@ -213,6 +213,7 @@ impl Render for NewerChangesWarning {
 
 fn shortcuts() -> Vec<(&'static str, Vec<(Vec<String>, String)>)> {
     let k = |s: &str| key_label(s);
+    let alt = |key: &str| if cfg!(target_os = "macos") { format!("⌥{key}") } else { format!("Alt+{key}") };
     let s = |s: &str| s.to_string();
     vec![
         (
@@ -301,6 +302,7 @@ fn shortcuts() -> Vec<(&'static str, Vec<(Vec<String>, String)>)> {
                 (vec![s("⇧W")], s("Start or resume the review walkthrough")),
                 (vec![s("j"), s("k"), s("↵")], s("Walkthrough: select a block, then open it")),
                 (vec![k("↓"), k("↑")], s("Walkthrough: next / previous block")),
+                (vec![alt("↓"), alt("↑")], s("Walkthrough: next / previous location")),
                 (vec![k("↵")], s("Walkthrough: mark reviewed and advance")),
                 (vec![s("r")], s("Submit review…")),
                 (
