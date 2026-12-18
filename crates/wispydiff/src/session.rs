@@ -58,6 +58,7 @@ pub struct Session {
     pub hidden_comment_prs: indexmap::IndexSet<String>,
     /// The assistant's panels (per repo), alive while the window is.
     pub assistant: crate::diff::assistant::Panels,
+    pub walkthrough: crate::diff::assistant::Panels,
     pub ignore_patterns: Vec<String>,
     ignore: GlobMatcher,
     pub drafts: Vec<ShownDraft>,
@@ -158,6 +159,7 @@ impl Session {
             hide_mechanical,
             hidden_comment_prs: settings::list(cx, "hiddenCommentPrs").into_iter().collect(),
             assistant: Default::default(),
+            walkthrough: Default::default(),
             ignore_patterns: Vec::new(),
             ignore: GlobMatcher::new(&[]),
             drafts: Vec::new(),
@@ -178,8 +180,8 @@ impl Session {
         // The window is gone (the app quits): its background work stops too.
         cx.on_release(|session, cx| {
             session.backend.shut_down();
-            // The assistant's own window goes with the main window.
-            if let Some(handle) = session.assistant.window.take() {
+            // Both pop-outs go with the main window.
+            for handle in [session.assistant.window.take(), session.walkthrough.window.take()].into_iter().flatten() {
                 cx.defer(move |cx| {
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
                 });
@@ -289,6 +291,7 @@ impl Session {
                     Ok(Refreshed::Moved(fresh)) => {
                         this.newer = Some(*fresh);
                         this.update_newer_keys(cx);
+                        this.refresh_mail(stack_id, cx);
                         cx.notify();
                     }
                     // The same commits: take the PRs' other details (title, auto-merge, …) as they are now.

@@ -1,0 +1,387 @@
+//! A range's walkthrough uses the same streaming chat, model picker and review tools as Assistant.
+use super::*;
+use wispy_core::assistant::{WalkthroughPlan, WalkthroughRole};
+
+pub(super) struct Walk {
+    pub(super) role: WalkthroughRole,
+    head: String,
+    loading: bool,
+    start: bool,
+    selected: usize,
+    scroll: gpui_kit::UniformListScrollHandle,
+    reviewed: HashSet<String>,
+    skipped: HashSet<String>,
+    preparing: HashSet<usize>,
+    queue: std::collections::VecDeque<usize>,
+}
+
+const PLACEMENT: &str = "walkthrough.placement";
+
+impl DiffViewer {
+    pub(crate) fn open_walkthrough(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_walk(true, window, cx);
+    }
+
+    pub(crate) fn follow_walkthrough(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.s(cx).walkthrough.window.is_some() || self.assistant.as_ref().is_some_and(|a| a.read(cx).walk.is_some()) {
+            self.show_walk(false, window, cx);
+        }
+    }
+
+    fn show_walk(&mut self, start: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let prs: Vec<_> = self.prs.iter().map(|p| p.number).collect();
+        let key = format!("{}:{:?}", self.stack_id, &prs[self.lo..=self.hi]);
+        let panel = self.s(cx).walkthrough.panels.get(&key).cloned().unwrap_or_else(|| {
+            let panel = cx.new(|cx| {
+                let mut p = AssistantPanel::new(self.backend.clone(), self.session.downgrade(), prs, self.assistant_width, window, cx);
+                p.walk = Some(Walk {
+                    role: WalkthroughRole::Planner,
+                    head: self.prs[self.hi].head_sha.clone(),
+                    loading: true,
+                    start,
+                    selected: 0,
+                    scroll: gpui_kit::UniformListScrollHandle::new(),
+                    reviewed: HashSet::new(),
+                    skipped: HashSet::new(),
+                    preparing: HashSet::new(),
+                    queue: Default::default(),
+                });
+                p
+            });
+            self.session.update(cx, |s, _| s.walkthrough.panels.insert(key.clone(), panel.clone()));
+            panel
+        });
+        sync_view(self, &panel, cx);
+        self.walkthrough_subscription = Some(cx.subscribe_in(&panel, window, |this, panel, event: &AssistantPanelEvent, window, cx| {
+            match event {
+                AssistantPanelEvent::Close | AssistantPanelEvent::Detach => {
+                    this.assistant = None;
+                    window.focus(&this.focus_handle_diff(), cx);
+                    if matches!(event, AssistantPanelEvent::Detach) {
+                        settings::set_pref(cx, PLACEMENT, "window");
+                        crate::assistant_window::show_walkthrough(this.session.clone(), cx);
+                    } else {
+                        this.scope_block(None, cx);
+                    }
+                }
+                AssistantPanelEvent::Dock => {
+                    settings::set_pref(cx, PLACEMENT, "sidebar");
+                    crate::assistant_window::close_walkthrough(&this.session, cx);
+                    panel.update(cx, |p, cx| p.rehome(window, false, cx));
+                    this.assistant = Some(panel.clone());
+                }
+                AssistantPanelEvent::OpenRef(r) => this.open_ref(r.clone(), window, cx),
+                AssistantPanelEvent::OpenComment(id) => this.open_comment(id, cx),
+                AssistantPanelEvent::ScopeBlock(block) => this.scope_block(block.clone(), cx),
+                AssistantPanelEvent::SwitchPanel => this.open_assistant(None, window, cx),
+                AssistantPanelEvent::DraftsChanged => this.session.update(cx, |s, cx| s.refresh_drafts(cx)),
+                AssistantPanelEvent::Resized => {}
+            }
+            cx.notify();
+        }));
+        self.session.update(cx, |s, cx| {
+            if s.walkthrough.current.as_ref() != Some(&key) {
+                s.walkthrough.current = Some(key);
+                cx.notify();
+            }
+        });
+        let detached = settings::pref(cx, PLACEMENT, &["sidebar", "window"], "sidebar") == "window";
+        let lines = start.then(|| self.selection_context(cx)).flatten();
+        panel.update(cx, |p, cx| {
+            if let Some(lines) = lines {
+                if !p.attached.iter().any(|(s, _)| *s == lines.0) { p.attached.push(lines); }
+            }
+            if start {
+                p.start_walk(cx);
+                if let Some(WalkthroughRole::Block { index, plan }) = p.walk.as_ref().map(|w| &w.role) {
+                    let block = &plan.blocks[*index];
+                    cx.emit(AssistantPanelEvent::ScopeBlock(Some((block.title.clone(), block.files.clone()))));
+                }
+            }
+            if !detached {
+                p.rehome(window, false, cx);
+                p.width = self.assistant_width;
+                if start { window.focus(&p.focus, cx); }
+            }
+        });
+        if !detached {
+            self.panel = None;
+            self.assistant = Some(panel);
+        } else if start {
+            crate::assistant_window::show_walkthrough(self.session.clone(), cx);
+        }
+        cx.notify();
+    }
+}
+
+impl AssistantPanel {
+    fn planner(&self) -> Option<&Thread> {
+        self.threads.iter().find(|t| t.walkthrough == Some(WalkthroughRole::Planner))
+    }
+
+    pub(super) fn planner_busy(&self) -> bool {
+        self.walk.as_ref().is_some_and(|w| w.loading || (!self.in_block() && !w.preparing.is_empty()))
+    }
+
+    fn block_thread(&self, index: usize) -> Option<&Thread> {
+        let id = self.planner()?.block_ids.get(index)?;
+        self.threads.iter().find(|t| t.id == *id)
+    }
+
+    fn decide_change(&mut self, apply: bool, cx: &mut Context<Self>) {
+        if self.planner_busy() || self.pending.is_some() { return; }
+        let Some(planner) = self.planner() else { return };
+        let Some(change) = &planner.plan_change else { return };
+        let task = self.backend.decide_plan_change(planner.id.clone(), change.id.clone(), apply);
+        self.walk.as_mut().unwrap().loading = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.walk.as_mut().unwrap().loading = false;
+                match result {
+                    Ok(thread) => {
+                        this.threads.retain(|t| t.id != thread.id);
+                        this.threads.push(thread);
+                    }
+                    Err(error) => this.note = Some(error),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn prepare_all(&mut self, cx: &mut Context<Self>) {
+        let Some(plan) = self.planner().and_then(|t| t.plan.as_ref()) else { return };
+        let remaining = (0..plan.blocks.len()).filter(|&i| self.block_thread(i).is_none()).collect();
+        self.walk.as_mut().unwrap().queue = remaining;
+        self.prepare_next(cx);
+    }
+
+    // Reserve room for a foreground question while the rest of the plan is being prepared.
+    fn prepare_next(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        while self.walk.as_ref().unwrap().preparing.len() < 2 {
+            let Some(index) = self.walk.as_mut().unwrap().queue.pop_front() else { return };
+            let Some(plan) = self.planner().and_then(|t| t.plan.clone()) else { return };
+            self.walk.as_mut().unwrap().preparing.insert(index);
+            let role = WalkthroughRole::Block { plan, index };
+            let config = NewThread {
+                provider: self.provider,
+                model: (!self.model.is_empty()).then(|| self.model.clone()),
+                effort: (!self.effort.is_empty()).then(|| self.effort.clone()),
+                hidden: Vec::new(),
+            };
+            let (tx, mut rx) = mpsc::unbounded();
+            let task = self.backend.ask_assistant(self.stack_id.clone(), self.lo, self.hi, None, Some(config), None,
+                Vec::new(), "Review this block.".into(), Some(role), move |event| {
+                    if matches!(event, AssistantEvent::Comment { .. }) { let _ = tx.unbounded_send(()); }
+                });
+            cx.spawn(async move |this, cx| {
+                while rx.next().await.is_some() {
+                    let _ = this.update(cx, |_, cx| cx.emit(AssistantPanelEvent::DraftsChanged));
+                }
+                let result = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.walk.as_mut().unwrap().preparing.remove(&index);
+                    match result {
+                        Ok(thread) => {
+                            if !thread.agent_messages.is_empty() { this.sync_mail(cx); }
+                            this.threads.push(thread);
+                        }
+                        Err(error) => this.note = Some(format!("Block {}: {error}", index + 1)),
+                    }
+                    this.prepare_next(cx);
+                });
+            }).detach();
+        }
+    }
+
+    pub(super) fn restore_walk(&mut self, result: Result<Vec<Thread>, String>, cx: &mut Context<Self>) {
+        let walk = self.walk.as_mut().unwrap();
+        walk.loading = false;
+        cx.notify();
+        let mut threads = match result {
+            Ok(threads) => threads,
+            Err(error) => { self.note = Some(error); return; }
+        };
+        threads.retain(|t| t.prs == self.view_prs && t.walkthrough_head.as_ref() == Some(&walk.head));
+        self.threads = threads;
+        let start = walk.start;
+        if let Some(planner) = self.planner() {
+            let key = format!("walkthrough.{}", planner.id);
+            let id = planner.id.clone();
+            let walk = self.walk.as_mut().unwrap();
+            walk.reviewed = settings::get(cx, &format!("{key}.reviewed")).unwrap_or_default();
+            walk.skipped = settings::get(cx, &format!("{key}.skipped")).unwrap_or_default();
+            self.show_thread(Some(id), cx);
+            if let Some(index) = settings::get(cx, &format!("{key}.block")) {
+                self.walk_block(index, false, cx);
+            }
+        } else if start {
+            self.start_walk(cx);
+        }
+    }
+
+    fn start_walk(&mut self, cx: &mut Context<Self>) {
+        let walk = self.walk.as_mut().unwrap();
+        walk.start = true;
+        if !walk.loading && self.pending.is_none() && self.planner().is_none() {
+            self.begin_review("Plan this walkthrough.", cx);
+        }
+    }
+
+    fn begin_review(&mut self, question: &str, cx: &mut Context<Self>) {
+        let (provider, model, effort) = self.choice();
+        self.ask(question.into(), Vec::new(), (provider, (!model.is_empty()).then_some(model), (!effort.is_empty()).then_some(effort)), cx);
+    }
+
+    pub(super) fn in_block(&self) -> bool {
+        matches!(self.walk.as_ref().map(|w| &w.role), Some(WalkthroughRole::Block { .. }))
+    }
+
+    pub(super) fn walk_overview(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_some() { return; }
+        let Some(planner) = self.planner() else { return };
+        let id = planner.id.clone();
+        settings::set(cx, &format!("walkthrough.{id}.block"), None::<usize>);
+        self.walk.as_mut().unwrap().role = WalkthroughRole::Planner;
+        cx.emit(AssistantPanelEvent::ScopeBlock(None));
+        self.show_thread(Some(id), cx);
+    }
+
+    pub(super) fn move_block(&mut self, delta: isize, open: bool, cx: &mut Context<Self>) {
+        let Some(count) = self.planner().and_then(|p| p.plan.as_ref()).map(|p| p.blocks.len()) else { return };
+        let walk = self.walk.as_mut().unwrap();
+        let index = walk.selected.saturating_add_signed(delta).min(count - 1);
+        if open {
+            self.walk_block(index, true, cx);
+        } else {
+            walk.selected = index;
+            walk.scroll.scroll_to_item(index, gpui_kit::ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
+    fn walk_block(&mut self, index: usize, start: bool, cx: &mut Context<Self>) {
+        let walk = self.walk.as_mut().unwrap();
+        if self.pending.is_some() || walk.loading || walk.preparing.contains(&index) { return; }
+        walk.queue.retain(|i| *i != index);
+        let Some(planner) = self.planner() else { return };
+        let Some(plan) = &planner.plan else { return };
+        let Some(block) = plan.blocks.get(index) else { return };
+        let role = WalkthroughRole::Block { plan: plan.clone(), index };
+        let id = self.block_thread(index).map(|t| t.id.clone());
+        if !start && id.is_none() { return; }
+        cx.emit(AssistantPanelEvent::ScopeBlock(Some((block.title.clone(), block.files.clone()))));
+        if start {
+            settings::set(cx, &format!("walkthrough.{}.block", planner.id), index);
+        }
+        let walk = self.walk.as_mut().unwrap();
+        walk.selected = index;
+        walk.role = role;
+        self.show_thread(id, cx);
+        if self.active.is_none() { self.begin_review("Review this block.", cx); }
+    }
+
+    pub(super) fn finish_block(&mut self, skip: bool, advance: bool, cx: &mut Context<Self>) {
+        if self.pending.is_some() { return; }
+        let Some((id, ids)) = self.planner().map(|p| (p.id.clone(), p.block_ids.clone())) else { return };
+        let walk = self.walk.as_mut().unwrap();
+        let WalkthroughRole::Block { index, .. } = &walk.role else { return };
+        let block = &ids[*index];
+        walk.reviewed.remove(block);
+        walk.skipped.remove(block);
+        if skip { walk.skipped.insert(block.clone()); } else { walk.reviewed.insert(block.clone()); }
+        settings::set(cx, &format!("walkthrough.{id}.reviewed"), &walk.reviewed);
+        settings::set(cx, &format!("walkthrough.{id}.skipped"), &walk.skipped);
+        cx.notify();
+        if !advance { return; }
+        let next = (1..ids.len()).map(|n| (index + n) % ids.len()).find(|i| {
+            !walk.reviewed.contains(&ids[*i]) && !walk.skipped.contains(&ids[*i])
+        });
+        match next {
+            Some(i) if !walk.preparing.contains(&i) => self.walk_block(i, true, cx),
+            _ => self.walk_overview(cx),
+        }
+    }
+
+    pub(super) fn walk_header(&self, cx: &Context<Self>) -> AnyElement {
+        let header = div().flex().flex_1().min_w(px(0.)).items_center().gap(u(8.));
+        match &self.walk.as_ref().unwrap().role {
+            WalkthroughRole::Planner => header.child(div().font_weight(FontWeight::SEMIBOLD).child("Walkthrough")).child(self.view_label.clone()),
+            WalkthroughRole::Block { index, plan } => header
+                .when(self.pending.is_none(), |d| d.child(button("‹ All blocks", false, cx).id("walkthrough-overview")
+                    .on_click(cx.listener(|this, _, _, cx| this.walk_overview(cx))).test_support()))
+                .child(format!("Block {} of {}", index + 1, plan.blocks.len())),
+        }.into_any_element()
+    }
+
+    pub(super) fn walk_controls(&self, cx: &Context<Self>) -> AnyElement {
+        let walk = self.walk.as_ref().unwrap();
+        let p = palette(cx).clone();
+        let section = div().w_full().flex().flex_col().p(u(12.)).gap(u(8.)).border_b_1().border_color(p.border);
+        if let WalkthroughRole::Block { plan, index } = &walk.role {
+            let block = &plan.blocks[*index];
+            return section.child(div().font_weight(FontWeight::SEMIBOLD).child(block.title.clone()))
+                .child(div().text_color(p.fg_muted).child(block.description.clone()))
+                .when(self.pending.is_none(), |d| d.child(div().flex().flex_wrap().gap(u(6.))
+                    .child(button("Reviewed & next", true, cx).id("walkthrough-reviewed").on_click(cx.listener(|this, _, _, cx| this.finish_block(false, true, cx))).test_support())
+                    .child(button(if self.active.as_ref().is_some_and(|id| walk.reviewed.contains(id)) { "✓ Reviewed" } else { "Mark reviewed" }, false, cx).id("walkthrough-stay").on_click(cx.listener(|this, _, _, cx| this.finish_block(false, false, cx))).test_support())
+                    .child(button("Skip", false, cx).id("walkthrough-skip").on_click(cx.listener(|this, _, _, cx| this.finish_block(true, true, cx))).test_support())))
+                .into_any_element();
+        }
+        let Some(plan) = self.planner().and_then(|t| t.plan.as_ref()) else {
+            return if walk.loading || self.pending.is_some() {
+                section.child(if walk.loading { "Loading walkthrough…" } else { "Planning review blocks…" })
+            } else {
+                section.child(button(if walk.start { "Retry planning" } else { "Start walkthrough" }, true, cx).id("walkthrough-start")
+                    .on_click(cx.listener(|this, _, _, cx| this.begin_review("Plan this walkthrough.", cx))).test_support())
+            }.into_any_element();
+        };
+        let count = plan.blocks.len();
+        let list = gpui_kit::uniform_list("walkthrough-list", count, cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+            let Some(plan) = this.planner().and_then(|t| t.plan.as_ref()) else { return Vec::new() };
+            range.map(|i| this.block_row(plan, i, cx)).collect()
+        })).track_scroll(&walk.scroll).w_full().h(u((count.min(5) * 62) as f32));
+        let ids = &self.planner().unwrap().block_ids;
+        let reviewed = ids.iter().filter(|id| walk.reviewed.contains(*id)).count();
+        let skipped = ids.iter().filter(|id| walk.skipped.contains(*id)).count();
+        section.child(plan.goal.clone())
+            .child(div().text_size(u(12.)).text_color(p.fg_muted).child(format!("{reviewed} / {count} reviewed · {skipped} skipped · {} excluded", plan.excluded.len())))
+            .child(list)
+            .when_some(self.planner().and_then(|t| t.plan_change.as_ref()), |d, change| {
+                d.child(div().text_color(p.accent).child(format!("Proposed change · {} blocks", change.plan.blocks.len())))
+                    .child(change.reason.clone())
+                    .when(self.pending.is_none() && !self.planner_busy(), |d| d.child(div().flex().gap(u(6.))
+                        .child(button("Apply", true, cx).id("apply-plan").on_click(cx.listener(|this, _, _, cx| this.decide_change(true, cx))).test_support())
+                        .child(button("Dismiss", false, cx).id("dismiss-plan").on_click(cx.listener(|this, _, _, cx| this.decide_change(false, cx))).test_support())))
+            })
+            .when(!walk.preparing.is_empty(), |d| d.child(div().text_color(p.fg_muted).child(format!("Preparing {} blocks…", walk.preparing.len() + walk.queue.len()))))
+            .when(self.pending.is_none() && !self.planner_busy() && (0..count).any(|i| self.block_thread(i).is_none()), |d| {
+                d.child(button("Prepare all", false, cx).id("walkthrough-prepare").on_click(cx.listener(|this, _, _, cx| this.prepare_all(cx))).test_support())
+            }).into_any_element()
+    }
+
+    fn block_row(&self, plan: &WalkthroughPlan, i: usize, cx: &Context<Self>) -> AnyElement {
+        let p = palette(cx).clone();
+        let walk = self.walk.as_ref().unwrap();
+        let block = &plan.blocks[i];
+        let preparing = walk.preparing.contains(&i);
+        let id = &self.planner().unwrap().block_ids[i];
+        let mark = if walk.reviewed.contains(id) { "✓" } else if walk.skipped.contains(id) { "–" }
+            else if preparing { "…" } else if let Some(t) = self.block_thread(i) {
+                if t.messages.last().is_some_and(|m| m.error) { "!" } else { "●" }
+            } else { "○" };
+        div().id(SharedString::from(format!("walkthrough-block-{i}"))).w_full().h(u(62.)).px(u(8.)).flex().flex_col().justify_center().gap(u(4.))
+            .border_t_1().border_color(p.border)
+            .when(i == walk.selected, |d| d.bg(p.selection))
+            .when(self.pending.is_none() && !preparing, |d| d.cursor_pointer().hover(|d| d.bg(p.bg_elevated)).on_click(cx.listener(move |this, _, _, cx| this.walk_block(i, true, cx))))
+            .child(div().flex().items_center().gap(u(6.))
+                .child(div().text_color(p.accent).child(mark))
+                .child(div().flex_1().min_w(px(0.)).text_ellipsis().font_weight(FontWeight::SEMIBOLD).child(format!("{}. {}", i + 1, block.title)))
+                .child(div().text_size(u(11.)).text_color(p.fg_muted).child(format!("{} files", block.files.len()))))
+            .child(div().text_size(u(12.)).text_color(p.fg_muted).text_ellipsis().child(block.description.clone()))
+            .test_support().into_any_element()
+    }
+}

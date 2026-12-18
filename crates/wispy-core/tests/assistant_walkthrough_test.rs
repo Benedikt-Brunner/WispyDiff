@@ -1,0 +1,139 @@
+mod support;
+
+use serde_json::{json, Value};
+use support::{pull_request, OriginRepo};
+use wispy_core::assistant::{Provider, WalkthroughPlan, WalkthroughRole};
+use wispy_core::cache::Cache;
+use wispy_core::github::GitHubClient;
+use wispy_core::highlight::Highlighter;
+use wispy_core::repo_store::RepoStore;
+use wispy_core::service::{NewThread, PrService};
+use wispy_core::stack::Stack;
+
+#[test]
+fn planner_covers_the_full_range_and_blocks_review_the_saved_plan() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let fake = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testing/fake-cli");
+    // SAFETY: this is the only test in this binary.
+    unsafe {
+        std::env::set_var("WISPY_CLAUDE_BIN", fake.join("claude"));
+        std::env::set_var("WISPY_CODEX_BIN", fake.join("codex"));
+        std::env::set_var("WISPY_FAKE_LOG", log.path());
+    }
+    let origin = OriginRepo::init();
+    origin.write("old.php", "old\n").commit("base");
+    origin.checkout_new("s/1");
+    origin.remove("old.php").write("new.php", "new\n").commit("replace");
+    origin.publish_pr(1, "s/1");
+    origin.checkout_new("s/2");
+    origin.write("README.md", "docs\n").commit("document");
+    origin.publish_pr(2, "s/2");
+    let url = origin.url();
+    let data = tempfile::tempdir().unwrap();
+    let service = PrService::new(
+        GitHubClient::new("http://127.0.0.1:9", "t").unwrap(),
+        RepoStore::new(data.path().join("repos"), None),
+        Cache::open(&data.path().join("cache.sqlite")).unwrap(),
+        Highlighter::new(),
+    );
+    let snapshot = service.fetch(Stack { prs: vec![pull_request(1, "main", "s/1", &url), pull_request(2, "s/1", "s/2", &url)], focus: 0, forks: Vec::new() }).unwrap();
+    let new = |provider| Some(NewThread { provider, model: None, effort: None, hidden: vec!["old.php".into()] });
+    let replacement = json!({"title":"Replacement", "description":"Read the new code.", "files":["new.php"]});
+    let removal = json!({"title":"Removal", "description":"Compare what disappeared.", "files":["old.php", "new.php"]});
+    let publish = |blocks: Value, excluded: Value| json!(["set_plan", {"goal":"Replace old code", "blocks":blocks, "excluded":excluded}]);
+    let valid = publish(json!([replacement, removal]), json!(["README.md"]));
+    let plan: WalkthroughPlan = serde_json::from_value(valid[1].clone()).unwrap();
+    let missing = publish(json!([replacement]), json!(["README.md"]));
+    let steps = json!([
+        missing,
+        publish(json!([]), json!([])),
+        publish(json!([replacement, replacement]), json!([])),
+        publish(json!([{"title":"Duplicate", "description":"Wrong", "files":["new.php","new.php","old.php"]}]), json!(["README.md"])),
+        publish(json!([replacement, removal]), json!(["README.md", "README.md"])),
+        publish(json!([replacement, removal]), json!(["README.md", "new.php"])),
+        publish(json!([replacement, removal]), json!(["README.md", "other.php"])),
+        valid,
+    ]);
+    let question = format!("tools:{steps}");
+    let planner = service.ask_walkthrough(&snapshot, (0, 1), None, new(Provider::Claude), &[], &question, WalkthroughRole::Planner, |_| {}).unwrap();
+    assert_eq!(planner.messages[0].text, question);
+    let answer = &planner.messages[1].text;
+    assert_eq!(answer.matches("set_plan: error:").count(), 7, "{answer}");
+    assert!(answer.contains("assign or exclude: old.php"));
+    assert_eq!(planner.plan.as_ref(), Some(&plan));
+    assert_eq!(planner.walkthrough_head.as_ref(), Some(&snapshot.heads[1]));
+
+    // A failed revision via ordinary ask retains both the planner's permissions and the previous plan.
+    let follow_up = format!("tools:{}", json!([missing]));
+    let continued = service.ask(&snapshot, (0, 1), Some(&planner.id), None, &[], &follow_up, |_| {}).unwrap();
+    assert!(continued.messages.last().unwrap().text.contains("assign or exclude: old.php"));
+    assert_eq!(continued.walkthrough, Some(WalkthroughRole::Planner));
+    assert_eq!(continued.plan, planner.plan);
+    assert_eq!(continued.walkthrough_head, planner.walkthrough_head);
+
+    let role = WalkthroughRole::Block { plan, index: 1 };
+    let question = format!("tools:{}", json!([valid]));
+    let block = service.ask_walkthrough(&snapshot, (0, 1), None, new(Provider::Codex), &[], &question, role.clone(), |_| {}).unwrap();
+    assert_eq!(block.walkthrough, Some(role));
+    assert_eq!(block.messages[0].text, question);
+    let regular = service.ask(&snapshot, (0, 1), None, new(Provider::Claude), &[], &question, |_| {}).unwrap();
+    assert!(regular.walkthrough.is_none() && regular.walkthrough_head.is_none());
+    for thread in [&regular, &block] {
+        assert!(thread.messages[1].text.contains("only the walkthrough planner"));
+        assert!(thread.plan.is_none());
+    }
+    let saved = service.assistant_threads(&snapshot).unwrap();
+    assert!(saved.contains(&continued) && saved.contains(&block) && saved.contains(&regular));
+    let entries = std::fs::read_to_string(log.path()).unwrap();
+    let prompts: Vec<_> = entries.lines().filter_map(|l| serde_json::from_str::<Value>(l).unwrap()["prompt"].as_str().map(str::to_owned)).collect();
+    assert!(prompts[0].contains("walkthrough planner") && !prompts[0].contains("reviewer hid"));
+    assert_eq!(prompts[1], follow_up);
+    assert!(prompts[2].contains("block 2: Removal") && prompts[2].contains("Replacement") && prompts[2].contains("Replace old code"));
+
+    let mut reordered = valid[1].clone();
+    reordered["blocks"].as_array_mut().unwrap().reverse();
+    reordered["reason"] = json!("Read removal before replacement.");
+    let request = format!("tools:{}", json!([["set_plan", reordered], ["propose_plan_change", reordered]]));
+    let proposed = service.ask(&snapshot, (0, 1), Some(&planner.id), None, &[], &request, |_| {}).unwrap();
+    assert!(proposed.messages.last().unwrap().text.contains("set_plan: error:"));
+    assert_eq!(proposed.plan, planner.plan);
+    let change = proposed.plan_change.unwrap();
+    let applied = service.decide_plan_change(&planner.id, &change.id, true).unwrap();
+    assert_eq!(applied.plan, Some(change.plan));
+    assert_eq!(applied.block_ids[0], block.id);
+    assert!(service.decide_plan_change(&planner.id, &change.id, true).is_err());
+
+    origin.write("new.php", "revision\n").commit("revise");
+    origin.publish_pr(2, "s/2");
+    let latest = service.fetch(snapshot.stack.clone()).unwrap();
+    for _ in 0..2 {
+        service.notify_walkthroughs(&snapshot, &latest).unwrap();
+    }
+    for thread in service.assistant_threads(&snapshot).unwrap() {
+        if thread.walkthrough.is_none() {
+            assert!(thread.agent_messages.is_empty());
+        } else {
+            assert_eq!(thread.agent_messages.len(), 1);
+            let notice = &thread.agent_messages[0].text;
+            assert!(notice.contains(&latest.heads[1]) && notice.contains("new.php"));
+            assert_eq!(thread.walkthrough_head.as_ref(), Some(&snapshot.heads[1]));
+        }
+    }
+
+    // A relayed instruction is valid only for the planner that received it, and only once.
+    let instruction = service.ask(&snapshot, (0, 1), Some(&block.id), None, &[], "Put replacement first again.", |_| {}).unwrap();
+    let original = format!("{}:{}", block.id, instruction.messages.len() - 1);
+    let relay = json!([["send_message", {"agent_id": planner.id, "intent": "user_request", "text": "Restore order", "original_message_id": original}]]);
+    service.ask(&snapshot, (0, 1), Some(&block.id), None, &[], &format!("tools:{relay}"), |_| {}).unwrap();
+    let mut restore = valid[1].clone();
+    restore["original_message_id"] = json!(original);
+    let request = format!("tools:{}", json!([["set_plan", restore]]));
+    let restored = service.ask(&snapshot, (0, 1), Some(&planner.id), None, &[], &request, |_| {}).unwrap();
+    assert_eq!(restored.plan, planner.plan);
+    assert_eq!(restored.block_ids, planner.block_ids);
+    reordered["original_message_id"] = json!(original);
+    let replay = format!("tools:{}", json!([["set_plan", reordered]]));
+    let unchanged = service.ask(&snapshot, (0, 1), Some(&planner.id), None, &[], &replay, |_| {}).unwrap();
+    assert_eq!(unchanged.plan, planner.plan);
+    assert!(unchanged.messages.last().unwrap().text.contains("set_plan: error:"));
+}

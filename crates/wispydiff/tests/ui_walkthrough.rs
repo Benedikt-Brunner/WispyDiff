@@ -1,0 +1,127 @@
+mod ui_c_support;
+use gpui_kit::{ElementId, TestAppContext};
+use std::time::{Duration, Instant};
+use ui_c_support::*;
+use wispy_core::drafts::DraftStatus;
+
+async fn click_element(ui: &Ui, cx: &mut TestAppContext, id: &'static str) {
+    let start = Instant::now();
+    let name = ElementId::Name(id.into());
+    loop {
+        ui.frame(cx);
+        if let Some(element) = ui
+            .snapshots(cx)
+            .iter()
+            .find(|s| s.visible() && s.path().last() == Some(&name))
+        {
+            ui.click(cx, element.bounds().center());
+            return;
+        }
+        assert!(start.elapsed() < TIMEOUT, "timed out waiting for {id}");
+        cx.executor().timer(Duration::from_millis(10)).await;
+    }
+}
+
+#[gpui_kit::test]
+async fn walkthrough_advances_to_remaining_block_and_reuses_plan(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    ui.focus_diff(cx);
+    ui.keys(cx, "shift-w");
+    ui.wait(cx, "walkthrough planned", |cx| {
+        ui.session.read(cx).walkthrough.current().is_some_and(|panel| panel.read(cx).threads.iter().any(|t| t.plan.is_some()))
+    }).await;
+    ui.frame(cx);
+    ui.keys(cx, "j enter");
+    ui.wait(cx, "block suggestion in the diff", |cx| {
+        ui.session.read(cx).drafts.iter().any(|d| {
+            d.draft.status == DraftStatus::Suggested && d.draft.body == "Check this edge case."
+        })
+    })
+    .await;
+
+    let reviews = || {
+        f.log()
+            .iter()
+            .filter_map(|entry| entry["prompt"].as_str())
+            .filter(|prompt| prompt.contains("Question: Review this block."))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let first = reviews();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].contains("block 2: Second part"));
+    let files = ui.diff(cx).read_with(cx, |d, _| d.filtered());
+    assert!(files[0] && !files.last().unwrap());
+    click_element(&ui, cx, "walkthrough-clear-scope").await;
+    assert!(ui.diff(cx).read_with(cx, |d, _| d.filtered().iter().all(|hidden| !hidden)));
+    click_element(&ui, cx, "walkthrough-reviewed").await;
+    ui.wait(cx, "review wraps to the first block", |_| {
+        reviews().len() == 2
+    })
+    .await;
+    let both = reviews();
+    assert!(both[1].contains("block 1: First part"));
+    assert_ne!(both[0], both[1]);
+
+    click_element(&ui, cx, "walkthrough-overview").await;
+    assert!(ui.diff(cx).read_with(cx, |d, _| d.filtered().iter().all(|hidden| !hidden)));
+    click_element(&ui, cx, "walkthrough-close").await;
+    ui.focus_diff(cx);
+    ui.keys(cx, "shift-w");
+    click_element(&ui, cx, "walkthrough-block-0").await;
+    click_element(&ui, cx, "walkthrough-overview").await;
+    let plans = f
+        .log()
+        .iter()
+        .filter_map(|entry| entry["prompt"].as_str())
+        .filter(|prompt| prompt.contains("Question: Plan this walkthrough."))
+        .count();
+    assert_eq!(plans, 1, "reopening the same range reused its plan");
+    assert_eq!(reviews().len(), 2, "existing block kept its conversation");
+    ui.close(cx).await;
+}
+
+#[gpui_kit::test]
+async fn prepare_all_keeps_overview_and_leaves_the_regular_assistant_free(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    click_element(&ui, cx, "walkthrough-button").await;
+    click_element(&ui, cx, "walkthrough-prepare").await;
+    ui.wait(cx, "two prepared chats and the planner", |cx| {
+        let panel = ui.session.read(cx).walkthrough.current().unwrap();
+        let p = panel.read(cx);
+        p.threads.len() == 3 && p.threads.iter().any(|t| t.plan.is_some() && Some(&t.id) == p.active.as_ref())
+    }).await;
+    click_element(&ui, cx, "assistant-detach").await;
+    ui.wait(cx, "walkthrough popped out", |cx| ui.session.read(cx).walkthrough.window.is_some()).await;
+    ui.focus_diff(cx);
+    ui.keys(cx, "a");
+    ui.wait(cx, "normal assistant open", |cx| ui.diff(cx).read(cx).assistant.is_some()).await;
+    let normal = ui.diff(cx).read_with(cx, |d, _| d.assistant.clone().unwrap());
+    assert!(normal.read_with(cx, |p, _| p.threads.is_empty()));
+    assert_ne!(Some(normal), ui.session.read_with(cx, |s, _| s.walkthrough.current()));
+    ui.close(cx).await;
+}
+
+#[gpui_kit::test]
+async fn new_commits_reach_planner_and_block_without_reloading_the_diff(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 5).await;
+    let before = ui.paths(cx);
+    click_element(&ui, cx, "walkthrough-button").await;
+    click_element(&ui, cx, "walkthrough-block-0").await;
+    click_element(&ui, cx, "walkthrough-overview").await;
+    f.push("docs/NOTES.md", "New review scope\n");
+    ui.refresh(cx).await;
+    ui.wait(cx, "revision queued for both agents", |cx| {
+        let panel = ui.session.read(cx).walkthrough.current().unwrap();
+        let threads = &panel.read(cx).threads;
+        threads.len() == 2 && threads.iter().all(|t| t.agent_messages.len() == 1 && t.agent_messages[0].text.contains("docs/NOTES.md"))
+    }).await;
+    assert_eq!(ui.paths(cx), before);
+    ui.close(cx).await;
+}

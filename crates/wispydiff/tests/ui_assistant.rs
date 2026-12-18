@@ -446,6 +446,27 @@ async fn assistant_mcp_comments_stream_then_edit_and_delete_drafts(cx: &mut Test
     ui.close(cx).await;
 }
 
+#[gpui_kit::test]
+async fn suggested_comment_opens_its_diff_card_and_only_acceptance_creates_a_draft(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    open(&ui, cx).await;
+    let thread = ask(&ui, cx, r#"tools:[["suggest_draft_comment",{"path":"src/Module0/Service0.php","start_line":24,"body":"Check this case."}]]"#).await;
+    let comment = &thread.messages.last().unwrap().comments[0];
+    assert_eq!(comment.error, None);
+    let id = comment.draft.as_ref().unwrap();
+    ui.wait(cx, "suggestion in diff", |cx| ui.session.read(cx).drafts.iter().any(|d| d.draft.id == *id && !d.draft.is_pending())).await;
+    click_element(&ui, cx, &format!("comment-ref-{}-1-0", thread.id));
+    ui.frame(cx);
+    click_element(&ui, cx, &format!("accept-{id}"));
+    ui.wait(cx, "accepted once", |cx| {
+        let drafts = &ui.session.read(cx).drafts;
+        drafts.len() == 1 && drafts[0].draft.id == *id && drafts[0].draft.is_pending()
+    }).await;
+    ui.close(cx).await;
+}
+
 // e2e: shows a new conversation from its start after scrolling down a long one
 #[gpui_kit::test]
 async fn new_conversation_starts_at_top_after_long_answer(cx: &mut TestAppContext) {

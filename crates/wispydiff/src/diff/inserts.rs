@@ -7,7 +7,7 @@ use gpui_kit::component::input::{Enter, IndentInline, InputEvent, OutdentInline,
 use gpui_kit::prelude::*;
 use gpui_kit::{
     div, px, AnyElement, App, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, KeyBinding, Render, SharedString, Subscription, Window,
+    FontWeight, KeyBinding, Render, SharedString, Subscription, TestSupportExt, Window,
 };
 use wispy_core::drafts::{DraftKind, DraftStatus};
 use wispy_core::github::{ReviewThread, ThreadComment};
@@ -400,7 +400,7 @@ impl DiffViewer {
             .py(u(6.))
             .pl(indent)
             .pr(u(24.))
-            .bg(p.bg)
+            .bg(if self.flash_comment.as_deref() == Some(key) { p.selection } else { p.bg })
             .font_family(crate::ui::sans_family(cx))
             .text_size(u(13.))
             .line_height(u(18.))
@@ -431,10 +431,11 @@ impl DiffViewer {
         let outdated = draft.kind == DraftKind::Line && shown.line.is_none();
         let opts = self.markdown_options(cx);
         let body = crate::markdown::markdown(SharedString::from(format!("draft-{id}")), &draft.body, true, &opts);
-        let (edit_id, delete_id) = (id.clone(), id.clone());
-        let (pr, path) = (shown.pr_index as usize, shown.path.clone().or_else(|| draft.path.clone()).unwrap_or_default());
-        let initial = draft.body.clone();
+        let suggested = draft.status == DraftStatus::Suggested;
+        let edit = shown.clone();
+        let delete_id = id.clone();
         card(&p)
+            .when(suggested, |d| d.border_color(p.accent))
             .when(draft.status == DraftStatus::Failed, |d| d.border_color(p.del_fg))
             .child(
                 div()
@@ -442,7 +443,11 @@ impl DiffViewer {
                     .items_center()
                     .gap(u(8.))
                     .text_size(u(12.))
-                    .child(status_badge("Draft", BadgeKind::Plain, cx))
+                    .child(if suggested {
+                        crate::ui::badge("Suggestion", p.accent, p.accent.opacity(0.12))
+                    } else {
+                        status_badge("Draft", BadgeKind::Plain, cx)
+                    })
                     .when(draft.assistant, |d| d.child(status_badge("by the assistant", BadgeKind::Plain, cx)))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(label.clone()))
                     .when(outdated, |d| d.child(status_badge("outdated — lines changed since", BadgeKind::Warn, cx)))
@@ -456,22 +461,31 @@ impl DiffViewer {
                 div()
                     .flex()
                     .gap(u(8.))
+                    .when(suggested, |d| {
+                        let (accept_id, body) = (id.clone(), draft.body.clone());
+                        d.child(button("Add draft", true, cx).id(SharedString::from(format!("accept-{id}"))).on_click(cx.listener(move |this, _, _, cx| {
+                            this.edit_draft(accept_id.clone(), body.clone(), cx)
+                        })).test_support())
+                    })
                     .child(button("Edit", false, cx).id(SharedString::from(format!("edit-{id}"))).on_click(cx.listener(move |this, _, window, cx| {
-                        this.edit_draft_open(edit_id.clone(), label.clone(), initial.clone(), pr, path.clone(), window, cx)
-                    })))
+                        this.edit_draft_open(&edit, &label, window, cx)
+                    })).test_support())
                     .child(
-                        button("Delete", false, cx)
-                            .id(SharedString::from(format!("delete-{id}")))
-                            .on_click(cx.listener(move |this, _, _, cx| this.delete_draft(delete_id.clone(), cx))),
+                        button(if suggested { "Dismiss" } else { "Delete" }, false, cx)
+                            .id(SharedString::from(if suggested { format!("dismiss-{id}") } else { format!("delete-{id}") }))
+                            .on_click(cx.listener(move |this, _, _, cx| this.delete_draft(delete_id.clone(), cx))).test_support(),
                     ),
             )
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn edit_draft_open(&mut self, id: String, label: String, initial: String, pr: usize, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        let source = Some((self.backend.clone(), self.stack_id.clone(), pr, path));
-        let composer = cx.new(|cx| Composer::new(format!("Edit draft · {label}"), initial, "Save", None, None, source, window, cx));
+    fn edit_draft_open(&mut self, shown: &ShownDraft, label: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = &shown.draft;
+        let id = draft.id.clone();
+        let path = shown.path.clone().or_else(|| draft.path.clone()).unwrap_or_default();
+        let source = Some((self.backend.clone(), self.stack_id.clone(), shown.pr_index as usize, path));
+        let (title, save) = if draft.status == DraftStatus::Suggested { ("Edit suggestion", "Add draft") } else { ("Edit draft", "Save") };
+        let composer = cx.new(|cx| Composer::new(format!("{title} · {label}"), draft.body.clone(), save, None, None, source, window, cx));
         let key = format!("draft:{id}");
         let draft_id = id.clone();
         cx.subscribe_in(&composer, window, move |this, _, event: &ComposerEvent, window, cx| match event {

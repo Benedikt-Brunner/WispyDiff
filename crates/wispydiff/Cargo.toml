@@ -12,7 +12,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 anyhow = "1"
 gpui-kit = "~0.6.6"
 wispy-core = { path = "../wispy-core" }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
 futures = "0.3"
 # preserve_order: capped records drop their oldest entries.
 serde_json = { version = "1", features = ["preserve_order"] }

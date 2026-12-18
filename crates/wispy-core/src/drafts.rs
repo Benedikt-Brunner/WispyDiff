@@ -22,6 +22,8 @@ pub enum DraftKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DraftStatus {
+    /// A local proposal, not a draft until the reviewer accepts it.
+    Suggested,
     Draft,
     /// Sent, outcome unknown (network failed mid-request); reconciled before the next submit.
     Posting,
@@ -58,6 +60,9 @@ pub struct Draft {
     /// Written by the assistant (shown as such until posted).
     #[serde(default)]
     pub assistant: bool,
+    /// Only an untouched, automatically added draft grants its creating thread write access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_owner: Option<String>,
     pub status: DraftStatus,
     pub error: Option<String>,
     /// Marker embedded in what was sent, to recognise it if the outcome was unknown.
@@ -68,7 +73,13 @@ pub struct Draft {
 
 impl Draft {
     pub fn is_pending(&self) -> bool {
-        self.status != DraftStatus::Posted
+        matches!(self.status, DraftStatus::Draft | DraftStatus::Posting | DraftStatus::Failed)
+    }
+
+    pub(crate) fn same_comment(&self, other: &Self) -> bool {
+        self.repo == other.repo && self.pr == other.pr && self.kind == other.kind && self.path == other.path
+            && self.side == other.side && self.line == other.line && self.start_line == other.start_line
+            && self.as_file == other.as_file && (self.line.is_none() || self.commit == other.commit) && self.body == other.body
     }
 }
 

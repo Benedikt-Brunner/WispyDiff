@@ -573,6 +573,7 @@ fn backend_commands_and_jobs_from_a_non_tokio_executor() {
         None,
         Vec::new(),
         "say:backend round trip".into(),
+        None,
         move |event| {
             assistant_sender.send(event).unwrap();
         },
@@ -601,6 +602,7 @@ fn backend_commands_and_jobs_from_a_non_tokio_executor() {
         None,
         Vec::new(),
         "follow up".into(),
+        None,
         |_| {},
     ))
     .unwrap();

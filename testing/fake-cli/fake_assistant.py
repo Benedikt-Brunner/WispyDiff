@@ -34,6 +34,23 @@ def main(provider):
         answer = comments(provider, args, prompt, question.endswith(":wait"))
     if question == "revise":
         answer = revise(provider, args)
+    if question == "Plan this walkthrough.":
+        files = changed_files(prompt)
+        split = max(1, len(files) // 2)
+        blocks = [{"title": "First part", "description": "Check the initial changes.", "files": files[:split]}]
+        if files[split:]:
+            blocks.append({"title": "Second part", "description": "Check the remaining changes.", "files": files[split:]})
+        Tools(provider, args).call("set_plan", {
+            "goal": "Review the change in two parts." if len(blocks) == 2 else "Review the change.",
+            "blocks": blocks,
+            "excluded": [],
+        })
+        answer = "Plan ready."
+    if question == "Review this block.":
+        Tools(provider, args).call("suggest_draft_comment", {
+            "path": changed_files(prompt)[-1], "body": "Check this edge case.",
+        })
+        answer = "Review ready."
     if question.startswith("say:"):
         answer = question[len("say:"):].replace("\\n", "\n")
 

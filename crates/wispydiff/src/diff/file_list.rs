@@ -116,7 +116,7 @@ impl DiffViewer {
         let p = palette(cx).clone();
         let files = self.view.summary.files.clone();
         let filtered = self.filtered();
-        let filtered_count = filtered.iter().filter(|f| **f).count();
+        let filtered_count = files.iter().enumerate().filter(|(i, f)| filtered[*i] && self.in_block(&f.path)).count();
         let current = self.current();
         // The current file's directories open when it is reached (not again while it stays current,
         // so they can be folded by hand).
@@ -192,6 +192,26 @@ impl DiffViewer {
             .border_color(p.border)
             .font_family(crate::ui::sans_family(cx))
             .child(resize_handle("files", false, cx))
+            .children(self.block_scope.as_ref().map(|scope| {
+                div()
+                    .id("walkthrough-clear-scope")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(u(6.))
+                    .m(u(6.))
+                    .px(u(8.))
+                    .py(u(4.))
+                    .rounded(u(6.))
+                    .bg(p.selection)
+                    .text_size(u(12.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(p.accent.opacity(0.2)))
+                    .on_click(cx.listener(|this, _, _, cx| this.scope_block(None, cx)))
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(format!("Block · {}", scope.title)))
+                    .child("×")
+                    .test_support()
+            }))
             .when(files.is_empty(), |d| d.child(div().p(u(12.)).text_size(u(12.)).text_color(p.fg_muted).child("No changed files")))
             .child(div().relative().flex_1().min_h(px(0.)).flex().flex_col().child(list).child(gpui_kit::base::Scrollbar::vertical(&self.file_scroll)))
             .child(
@@ -365,7 +385,7 @@ impl DiffViewer {
 
     /// The menu's extensions for the files in view (see [`menu_extensions`]).
     pub(crate) fn extensions(&self) -> Vec<(String, usize, usize)> {
-        menu_extensions(self.view.summary.files.iter().map(|f| f.path.as_str()))
+        menu_extensions(self.view.summary.files.iter().filter(|f| self.in_block(&f.path)).map(|f| f.path.as_str()))
     }
 
     /// Ticking an extension (or "Show all") switches a filter that was off back on.
