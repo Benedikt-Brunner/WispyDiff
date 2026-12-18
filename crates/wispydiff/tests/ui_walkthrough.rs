@@ -1,5 +1,5 @@
 mod ui_c_support;
-use gpui_kit::{AppContext, ElementId, TestAppContext};
+use gpui_kit::{AppContext, ElementId, Focusable, TestAppContext};
 use std::time::{Duration, Instant};
 use ui_c_support::*;
 use wispy_core::drafts::DraftStatus;
@@ -111,16 +111,47 @@ async fn leaving_a_streaming_block_keeps_its_turn_and_does_not_steal_focus(cx: &
     click_element(&ui, cx, "walkthrough-overview").await;
     click_element(&ui, cx, "walkthrough-block-0").await;
     assert!(panel.read_with(cx, |p, _| p.testing_pending_text().is_some_and(|s| s.contains("Checking"))));
-    click_element(&ui, cx, "walkthrough-overview").await;
-    click_element(&ui, cx, "walkthrough-block-1").await;
-    ui.wait(cx, "second block ready", |cx| panel.read(cx).threads.len() == 3).await;
+    cx.update_window(ui.window, |_, window, cx| window.focus(&panel.read(cx).focus_handle(cx), cx)).unwrap();
+    ui.frame(cx);
+    ui.keys(cx, &secondary("down"));
     let second = panel.read_with(cx, |p, _| p.active.clone().unwrap());
     assert_ne!(first, second);
+    ui.keys(cx, &secondary("up"));
+    assert!(panel.read_with(cx, |p, _| p.testing_pending_text().is_some_and(|s| s.contains("Checking"))));
+    ui.keys(cx, &secondary("down"));
     f.go();
     ui.wait(cx, "background answer saved", |cx| {
         panel.read(cx).threads.iter().any(|t| t.id == first && t.messages.last().unwrap().text == "Checking finished")
     }).await;
     assert_eq!(panel.read_with(cx, |p, _| p.active.clone()), Some(second));
+    ui.close(cx).await;
+}
+
+#[gpui_kit::test]
+async fn background_repository_request_opens_the_waiting_block(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    ui.focus_diff(cx);
+    ui.keys(cx, "shift-w");
+    click_element(&ui, cx, "walkthrough-block-0").await;
+    let panel = ui.session.read_with(cx, |s, _| s.walkthrough.current().unwrap());
+    ui.wait(cx, "both blocks ready", |cx| panel.read(cx).threads.len() == 3).await;
+    let first = panel.read_with(cx, |p, _| p.active.clone().unwrap());
+    cx.update_window(ui.window, |_, window, cx| {
+        panel.update(cx, |p, cx| p.focus_question(window, cx));
+    }).unwrap();
+    ui.input(cx, r#"tools:[["request_repository", {"repo":"acme/framework", "reason":"Check the API"}]]"#);
+    ui.keys(cx, "enter");
+    click_element(&ui, cx, "walkthrough-overview").await;
+    click_element(&ui, cx, "walkthrough-block-1").await;
+    click_element(&ui, cx, "walkthrough-access").await;
+    assert_eq!(panel.read_with(cx, |p, _| p.active.clone()), Some(first));
+    assert_eq!(panel.read_with(cx, |p, _| p.testing_repo_requests()[0].entry.label()), "acme/framework");
+    click_element(&ui, cx, "assistant-request-deny-0").await;
+    ui.wait(cx, "request resolved", |cx| panel.read(cx).testing_pending_text().is_none()).await;
+    click_element(&ui, cx, "walkthrough-overview").await;
+    assert!(ui.shown(cx, "walkthrough-access").is_none());
     ui.close(cx).await;
 }
 

@@ -11,6 +11,7 @@ pub(super) struct Walk {
     scroll: gpui_kit::UniformListScrollHandle,
     reviewed: HashSet<String>,
     skipped: HashSet<String>,
+    opened: HashSet<String>,
     preparing: HashSet<usize>,
     pub(super) background: HashMap<String, Pending>,
     queue: std::collections::VecDeque<usize>,
@@ -51,6 +52,7 @@ impl DiffViewer {
                     scroll: gpui_kit::UniformListScrollHandle::new(),
                     reviewed: HashSet::new(),
                     skipped: HashSet::new(),
+                    opened: HashSet::new(),
                     preparing: HashSet::new(),
                     background: HashMap::new(),
                     queue: Default::default(),
@@ -218,6 +220,7 @@ impl AssistantPanel {
             let walk = self.walk.as_mut().unwrap();
             walk.reviewed = settings::get(cx, &format!("{key}.reviewed")).unwrap_or_default();
             walk.skipped = settings::get(cx, &format!("{key}.skipped")).unwrap_or_default();
+            walk.opened = settings::get(cx, &format!("{key}.opened")).unwrap_or_default();
             self.show_thread(Some(id), cx);
             if let Some(index) = settings::get(cx, &format!("{key}.block")) {
                 self.walk_block(index, false, cx);
@@ -244,11 +247,15 @@ impl AssistantPanel {
         matches!(self.walk.as_ref().map(|w| &w.role), Some(WalkthroughRole::Block { .. }))
     }
 
-    pub(super) fn walk_overview(&mut self, cx: &mut Context<Self>) {
+    fn leave_block(&mut self) {
         if let Some(pending) = self.pending.take() {
             let block = self.active_block_id().expect("returning from a block").to_owned();
             self.walk.as_mut().unwrap().background.insert(block, pending);
         }
+    }
+
+    pub(super) fn walk_overview(&mut self, cx: &mut Context<Self>) {
+        self.leave_block();
         let Some(planner) = self.planner() else { return };
         let id = planner.id.clone();
         settings::set(cx, &format!("walkthrough.{id}.block"), None::<usize>);
@@ -271,9 +278,9 @@ impl AssistantPanel {
     }
 
     fn walk_block(&mut self, index: usize, start: bool, cx: &mut Context<Self>) {
-        let walk = self.walk.as_mut().unwrap();
-        if self.pending.is_some() || walk.loading { return; }
-        walk.queue.retain(|i| *i != index);
+        let walk = self.walk.as_ref().unwrap();
+        if walk.loading || (self.pending.is_some() && !self.in_block()) { return; }
+        if self.in_block() && walk.selected == index { return; }
         let Some(planner) = self.planner() else { return };
         let Some(plan) = &planner.plan else { return };
         let Some(block) = plan.blocks.get(index) else { return };
@@ -282,10 +289,12 @@ impl AssistantPanel {
         let id = self.block_thread(index).map(|t| t.id.clone());
         if !start && id.is_none() { return; }
         cx.emit(AssistantPanelEvent::ScopeBlock(Some((block.title.clone(), block.files.clone()))));
-        if start {
-            settings::set(cx, &format!("walkthrough.{}.block", planner.id), index);
-        }
+        let key = format!("walkthrough.{}", planner.id);
+        self.leave_block();
         let walk = self.walk.as_mut().unwrap();
+        if start { settings::set(cx, &format!("{key}.block"), index); }
+        if walk.opened.insert(block_id.clone()) { settings::set(cx, &format!("{key}.opened"), &walk.opened); }
+        walk.queue.retain(|i| *i != index);
         walk.selected = index;
         walk.role = role;
         self.pending = walk.background.remove(&block_id);
@@ -330,7 +339,13 @@ impl AssistantPanel {
     pub(super) fn walk_controls(&self, opts: &RenderOptions, cx: &Context<Self>) -> AnyElement {
         let walk = self.walk.as_ref().unwrap();
         let p = palette(cx).clone();
-        let section = div().w_full().flex().flex_col().p(u(12.)).gap(u(8.)).border_b_1().border_color(p.border);
+        let request = self.planner().and_then(|planner| planner.block_ids.iter().position(|id| {
+            walk.background.get(id).is_some_and(|turn| !turn.requests.is_empty())
+        }));
+        let section = div().w_full().flex().flex_col().p(u(12.)).gap(u(8.)).border_b_1().border_color(p.border)
+            .when_some(request, |d, i| d.child(button(format!("Block {} requests repository access ›", i + 1), false, cx)
+                .id("walkthrough-access").text_color(p.accent)
+                .on_click(cx.listener(move |this, _, _, cx| this.walk_block(i, true, cx))).test_support()));
         if let WalkthroughRole::Block { plan, index } = &walk.role {
             let block = &plan.blocks[*index];
             return section.child(div().font_weight(FontWeight::SEMIBOLD).child(preview(&block.title)))
@@ -382,13 +397,18 @@ impl AssistantPanel {
         let p = palette(cx).clone();
         let walk = self.walk.as_ref().unwrap();
         let block = &plan.blocks[i];
-        let preparing = walk.preparing.contains(&i);
         let id = &self.planner().unwrap().block_ids[i];
-        let running = walk.background.contains_key(id);
-        let mark = if walk.reviewed.contains(id) { "✓" } else if walk.skipped.contains(id) { "–" }
-            else if preparing { "…" } else if let Some(t) = self.block_thread(i) {
-                if t.messages.last().is_some_and(|m| m.error) { "!" } else { "●" }
-            } else { "○" };
+        let thread = self.block_thread(i);
+        let (mark, state) = if walk.reviewed.contains(id) { ("✓", "Reviewed") }
+            else if walk.skipped.contains(id) { ("–", "Skipped") }
+            else if walk.opened.contains(id) { ("◐", "In progress") }
+            else if thread.is_some() { ("●", "Ready") }
+            else { ("○", "Not started") };
+        let status = if let Some(turn) = walk.background.get(id) {
+            if !turn.requests.is_empty() { "Needs access" } else if walk.preparing.contains(&i) { "Preparing…" } else { "Running…" }
+        } else if thread.is_some_and(|t| t.messages.last().is_some_and(|m| m.error)) { "Error" } else { state };
+        let files = block.files.len();
+        let unit = if files == 1 { "file" } else { "files" };
         div().id(SharedString::from(format!("walkthrough-block-{i}"))).w_full().h(u(62.)).px(u(8.)).flex().flex_col().justify_center().gap(u(4.))
             .border_t_1().border_color(p.border)
             .when(i == walk.selected, |d| d.bg(p.selection))
@@ -396,7 +416,7 @@ impl AssistantPanel {
             .child(div().flex().items_center().gap(u(6.))
                 .child(div().text_color(p.accent).child(mark))
                 .child(div().flex_1().min_w(px(0.)).text_ellipsis().font_weight(FontWeight::SEMIBOLD).child(format!("{}. {}", i + 1, preview(&block.title))))
-                .child(div().text_size(u(11.)).text_color(p.fg_muted).child(if running { "Running…".into() } else { format!("{} files", block.files.len()) })))
+                .child(div().flex_shrink_0().text_size(u(11.)).text_color(p.fg_muted).child(format!("{status} · {files} {unit}"))))
             .child(div().text_size(u(12.)).text_color(p.fg_muted).text_ellipsis().child(preview(&block.description)))
             .test_support().into_any_element()
     }

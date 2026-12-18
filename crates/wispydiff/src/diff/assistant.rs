@@ -864,6 +864,7 @@ impl AssistantPanel {
                             if open {
                                 pending.requests.push(request);
                             }
+                            cx.notify();
                         }
                         AssistantEvent::Comment { outcome } => {
                             // The assistant changed the drafts mid-answer: show them right away.
