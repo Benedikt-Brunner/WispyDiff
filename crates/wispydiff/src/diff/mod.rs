@@ -685,6 +685,7 @@ impl DiffViewer {
             s.is_viewed(&f.content_key).hash(&mut h);
         }
         for d in &s.drafts {
+            d.draft.change.as_ref().map(|c| &c.id).hash(&mut h);
             (&d.draft.id, &d.draft.body, d.line, d.start_line, &d.path, format!("{:?}", d.draft.status)).hash(&mut h);
         }
         for t in &s.threads {

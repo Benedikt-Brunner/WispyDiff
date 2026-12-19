@@ -8,7 +8,7 @@ use gpui_kit::component::input::{IndentInline, Input, InputEvent, InputState, Ou
 use gpui_kit::prelude::*;
 use gpui_kit::{
     anchored, deferred, div, px, AnyElement, App, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, FontWeight, KeyBinding, Render, SharedString, Subscription, Window,
+    FocusHandle, Focusable, FontWeight, KeyBinding, Render, SharedString, Subscription, TestSupportExt, Window,
 };
 use wispy_core::drafts::{Draft, DraftKind, DraftStatus};
 use wispy_core::github::Verdict;
@@ -16,6 +16,7 @@ use wispy_core::merge::{MergeInfo, MergeMethod, MergeOutcome, MergeRequest};
 use wispy_core::review::{Outcome, Plan, Planned};
 
 use crate::backend::{Backend, OpenedStack, PrPlan, SubmitPlan};
+use crate::diff::assistant::AssistantPanelEvent;
 use crate::logic::comments::line_label;
 use crate::logic::stack_tree::guides;
 use crate::session::Session;
@@ -292,6 +293,19 @@ impl SubmitSheet {
 
     fn summary_text(&self, number: u64, cx: &App) -> String {
         self.summaries.get(&number).map(|s| s.read(cx).value().trim().to_string()).unwrap_or_default()
+    }
+
+    // Only findings linked to comments going out on this PR belong in its summary.
+    fn walkthrough_summary(&self, number: u64, cx: &App) -> Option<String> {
+        let panel = self.session.read(cx).walkthrough.current()?;
+        let panel = panel.read(cx);
+        let planner = panel.planner()?;
+        if !planner.prs.contains(&number) || self.submitting || !self.summary_text(number, cx).is_empty() { return None; }
+        let ids: HashSet<_> = self.planned_for(number).iter().filter(|d| !matches!(d.plan, Plan::Outdated)).map(|d| &d.draft.id).collect();
+        if ids.is_empty() { return None; }
+        let lines: Vec<_> = panel.latest_findings().into_iter().filter(|(_, f)| f.status == "open" && f.draft.as_ref().is_some_and(|id| ids.contains(id)))
+            .map(|(_, f)| format!("- {}", f.title)).collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
     fn has_review_work(&self, number: u64, cx: &App) -> bool {
@@ -816,6 +830,13 @@ impl SubmitSheet {
                             })),
                     ),
             )
+            .when_some(self.walkthrough_summary(number, cx), |d, text| d.child(
+                link_button("Use walkthrough findings as summary", cx).id(("walkthrough-summary", index))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !this.submitting && this.summary_text(number, cx).is_empty() {
+                            this.summaries[&number].update(cx, |s, cx| { s.set_value(text.clone(), window, cx); s.focus(window, cx); });
+                        }
+                    })).test_support()))
             .children(summary.map(|s| {
                 Textarea::new(&s).disabled(self.submitting).on_paste(move |item, window, cx| weak.update(cx, |this, cx| this.paste_into_summary(number, item, window, cx)).unwrap_or(false))
             }))
@@ -970,7 +991,8 @@ impl Render for SubmitSheet {
         let guides = self.plan.as_ref().map_or_else(Vec::new, |pl| guides(pl.prs.len(), |i| pl.prs[i].parent));
         let prs: Vec<AnyElement> = guides.into_iter().enumerate().map(|(i, guide)| self.render_pr(i, guide, cx)).collect();
         let submit_label = self.submit_label(cx);
-        let suggestions = self.session.read(cx).drafts.iter().filter(|d| d.draft.status == DraftStatus::Suggested).count();
+        let suggestions: Vec<_> = self.session.read(cx).drafts.iter().enumerate()
+            .filter_map(|(i, d)| (d.draft.status == DraftStatus::Suggested).then_some(i)).collect();
         floating(820., cx)
             .max_h(gpui_kit::relative(0.76))
             .key_context("SubmitSheet")
@@ -1038,11 +1060,38 @@ impl Render for SubmitSheet {
                         }
                     }))),
             )
-            .when(suggestions > 0, |d| {
-                let noun = if suggestions == 1 { "suggestion" } else { "suggestions" };
-                d.child(div().px(u(16.)).py(u(8.)).text_size(u(12.)).text_color(p.fg_muted).child(format!(
-                    "{suggestions} pending {noun} will stay in the diff and won’t be submitted."
-                )))
+            .when(!suggestions.is_empty(), |d| {
+                let count = suggestions.len();
+                let noun = if count == 1 { "suggestion" } else { "suggestions" };
+                let links = gpui_kit::uniform_list("sheet-suggestions", count, cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    let drafts = &this.session.read(cx).drafts;
+                    range.filter_map(|row| {
+                        let shown = drafts.get(suggestions[row])?;
+                        let draft = &shown.draft;
+                        let id = draft.id.clone();
+                        let path = shown.path.as_ref().or(draft.path.as_ref()).map_or("file", String::as_str);
+                        let line = line_label(shown.start_line, shown.line);
+                        let preview = draft.body.lines().next().unwrap_or_default();
+                        Some(link_button(format!("#{} · {path} {line} — {preview}", draft.pr), cx)
+                            .id(SharedString::from(format!("sheet-suggestion-{id}"))).test_support()
+                            .h(u(22.)).whitespace_nowrap().overflow_hidden().text_ellipsis()
+                            .when(this.submitting, |d| d.opacity(0.6).cursor_default())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let session = this.session.read(cx);
+                                if this.submitting || !session.drafts.iter().any(|d| d.draft.id == id && d.draft.status == DraftStatus::Suggested) {
+                                    return;
+                                }
+                                // Every viewer subscribes to its repo’s Assistant, even when closed.
+                                if let Some(panel) = session.assistant.current() {
+                                    cx.emit(SheetEvent::Close);
+                                    panel.update(cx, |_, cx| cx.emit(AssistantPanelEvent::OpenComment(id.clone())));
+                                }
+                            })))
+                    }).collect()
+                })).w_full().h(u((count.min(3) * 22) as f32));
+                d.child(div().px(u(16.)).py(u(8.)).text_size(u(12.)).text_color(p.fg_muted)
+                    .child(format!("{count} pending {noun} will stay in the diff and won’t be submitted."))
+                    .child(links))
             })
             .when_some(self.error.clone(), |d, error| {
                 d.child(

@@ -21,7 +21,7 @@ fn planner_covers_the_full_range_and_blocks_review_the_saved_plan() {
         std::env::set_var("WISPY_FAKE_LOG", log.path());
     }
     let origin = OriginRepo::init();
-    origin.write("old.php", "old\n").commit("base");
+    origin.write("old.php", "old\n").write(".wispy.toml", "review_instructions = 'Check the upgrade path'\n").commit("base");
     origin.checkout_new("s/1");
     origin.remove("old.php").write("new.php", "new\n").commit("replace");
     origin.publish_pr(1, "s/1");
@@ -30,6 +30,8 @@ fn planner_covers_the_full_range_and_blocks_review_the_saved_plan() {
     origin.publish_pr(2, "s/2");
     let url = origin.url();
     let data = tempfile::tempdir().unwrap();
+    std::fs::write(data.path().join("review.toml"), "conversation_language = 'German'\ncomment_language = 'English'\ninstructions = 'skill.md'\n").unwrap();
+    std::fs::write(data.path().join("skill.md"), "Check the rollback path").unwrap();
     let service = PrService::new(
         GitHubClient::new("http://127.0.0.1:9", "t").unwrap(),
         RepoStore::new(data.path().join("repos"), None),
@@ -42,7 +44,7 @@ fn planner_covers_the_full_range_and_blocks_review_the_saved_plan() {
     let removal = |side: &str, start: u32, end: u32| json!({"title":"Removal", "description":"Compare what disappeared.", "files":[
         {"path":"old.php", "side":side, "start_line":start, "end_line":end}, "new.php"
     ]});
-    let publish = |blocks: Value, excluded: Value| json!(["set_plan", {"goal":"Replace old code", "blocks":blocks, "excluded":excluded}]);
+    let publish = |blocks: Value, excluded: Value| json!(["set_plan", {"goal":"Replace old code", "blocks":blocks, "excluded":excluded, "exclusion_reasons":{"README.md":"Generated reference"}}]);
     let invalid = [removal("RIGHT", 1, 1), removal("LEFT", 0, 1), removal("LEFT", 2, 1), removal("LEFT", 1, 2)];
     let removal = removal("LEFT", 1, 1);
     let valid = publish(json!([replacement, removal]), json!(["README.md"]));
@@ -95,6 +97,10 @@ fn planner_covers_the_full_range_and_blocks_review_the_saved_plan() {
     let entries = std::fs::read_to_string(log.path()).unwrap();
     let prompts: Vec<_> = entries.lines().filter_map(|l| serde_json::from_str::<Value>(l).unwrap()["prompt"].as_str().map(str::to_owned)).collect();
     assert!(prompts[0].contains("walkthrough planner") && !prompts[0].contains("reviewer hid"));
+    for prompt in [&prompts[0], &prompts[2]] {
+        assert!(prompt.contains("German") && prompt.contains("English"));
+        assert!(prompt.contains("Check the rollback path") && prompt.contains("Check the upgrade path"));
+    }
     assert_eq!(prompts[1], follow_up);
     assert!(prompts[2].contains("block 2: Removal") && prompts[2].contains("Replacement") && prompts[2].contains("Replace old code"));
 

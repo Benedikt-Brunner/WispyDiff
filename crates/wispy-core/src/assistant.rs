@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 
 mod models;
+mod guidance;
+pub(crate) use guidance::review_guidance;
 pub use models::{claude_models, codex_models, mythos, AssistantModel, ReasoningEffort};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -506,7 +508,7 @@ pub fn first_prompt(context: &Context, lines: &[Selection], question: &str) -> S
          like `src/app.ts:42` or `src/app.ts:42-50`: the reviewer clicks them to jump there in the diff.\n\n\
          The review's draft comments live in the reviewer's app, and its `wispy` tools work on them: \
          `add_draft_comment` adds one on lines of the checkout or of any PR of the stack. `list_drafts` shows pending drafts by ref. \
-         Use `edit_draft` and `delete_draft` only on your own untouched automatic drafts. Propose other changes in chat. For verified defects and comments the reviewer \
+         Use `edit_draft` and `delete_draft` with a reason only on your own untouched automatic drafts or pending suggestions. Use `propose_draft_change` for protected file or line drafts. For verified defects and comments the reviewer \
          requests or agrees to, add each one with `add_draft_comment` immediately. For uncertain feedback, improvements \
          and questions for the author, use `suggest_draft_comment` for the reviewer to accept or dismiss. Investigate \
          the reviewer's questions; they aren't consent to comment. Put each comment on the PR where it fits best: \
@@ -762,6 +764,7 @@ pub enum CommentAction {
     #[default]
     Add,
     Suggest,
+    Propose,
     Edit,
     Delete,
 }
@@ -823,6 +826,8 @@ pub struct WalkthroughPlan {
     pub goal: String,
     pub blocks: Vec<WalkthroughBlock>,
     pub excluded: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub exclusion_reasons: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -848,6 +853,16 @@ pub enum WalkthroughLocation {
 }
 
 impl WalkthroughLocation {
+    pub(crate) fn covers(&self, stop: &Self) -> bool {
+        self.path() == stop.path() && match (self, stop) {
+            (Self::File(_), _) => true,
+            (Self::Lines { side, start_line, end_line, .. }, Self::Lines { side: s, start_line: a, end_line: b, .. }) => {
+                side == s && start_line <= a && b <= end_line
+            }
+            _ => false,
+        }
+    }
+
     pub fn path(&self) -> &str {
         match self {
             Self::File(path) | Self::Lines { path, .. } => path,
@@ -870,13 +885,14 @@ impl WalkthroughRole {
                 Check existing drafts and inspect diffs. Partition the full net change by concept, not commit or filter, including deletions, tests and leftover code. \
                 Call `set_plan` with the goal, uniquely titled blocks in reading order, one or two sentences of scope per block, and ordered locations. \
                 Prefer precise ranges from `file_diff`, production before tests. Use a plain path for a whole file. \
-                Assign each changed path to one or more blocks or list it once in excluded and explain why in the overview. Correct any validation errors. \
+                Assign each changed path to one or more blocks or list it once in excluded with its reason in exclusion_reasons. Correct any validation errors. \
                 Stop at the overview; don't review the blocks yet. For revisions use `propose_plan_change` unless the reviewer explicitly instructed that exact change. \
                 For an explicit instruction, call `set_plan` with the current reviewer message ID from read_conversation or the delegated original_message_id after checking original_text. Questions are not instructions.".into()),
             Self::Block { plan, index } => {
                 let block = plan.blocks.get(*index).ok_or_else(|| crate::Error::Assistant("no such walkthrough block".into()))?;
                 Ok(format!("You are reviewing walkthrough block {}: {}. Whole plan in reading order: {}\n\
-                    Review your assigned files with `file_diff`. Check existing drafts to avoid duplicates. Link production locations first; group tests separately unless central. \
+                    Review your assigned files with `file_diff`. Call `set_locations` with the ranges that support your explanation, in reading order. Link production locations first; group tests separately unless central. \
+                    Check `list_findings` and existing drafts before commenting. Record new evidence with `update_finding`, linking the comment ref or proposal ID. Do not repeat dismissed feedback without new evidence. \
                     Explain the gap, then the mechanism including removed safeguards in at most 200 words. Follow with numbered observations, precise references, evidence and recommendations. \
                     Verify against primary sources and reachable paths. Distinguish introduced problems, widened exposure, pre-existing issues, mitigations and cleared suspicions.",
                     index + 1, block.title, serde_json::to_string(plan).expect("serializable walkthrough plan")))
@@ -887,6 +903,8 @@ impl WalkthroughRole {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentMessage {
+    #[serde(skip)]
+    pub seq: i64,
     #[serde(default)]
     pub(crate) chains: Vec<String>,
     pub sender: String,
@@ -916,6 +934,20 @@ pub struct Thread {
     /// Head of the range when this walkthrough thread started, even after follow-ups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walkthrough_head: Option<String>,
+    #[serde(default)]
+    pub reload: Option<ReloadAdvice>,
+    #[serde(default)]
+    pub revised: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<Finding>,
+    /// Block IDs whose assignments need another look on this head.
+    #[serde(default)]
+    pub changed_blocks: Vec<String>,
+    /// Ordered stops published by this block, independent of the planner's assignment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locations: Vec<WalkthroughLocation>,
     /// Latest validated plan published by this planner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<WalkthroughPlan>,
@@ -947,6 +979,22 @@ pub struct Thread {
     /// What its assistant was last told about the other repositories.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contexts: Vec<SeenContext>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReloadAdvice {
+    pub revision: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Finding {
+    pub id: String,
+    pub title: String,
+    pub evidence: String,
+    pub status: String,
+    pub draft: Option<String>,
+    pub at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

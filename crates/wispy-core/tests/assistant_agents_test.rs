@@ -128,4 +128,46 @@ fn agents_discover_stack_peers_and_queue_verified_requests_until_a_successful_tu
     assert_eq!(resumed.pending_mail, 0);
     assert_eq!(resumed.messages.len(), held.messages.len() + 2);
     service.follow_up_mail(&stack, (0, 0), &planner.id, |_| panic!("empty turn started")).unwrap();
+
+    let calls = json!([["update_finding", {"title":"Missing guard", "evidence":"empty input", "status":"open"}],
+        ["update_finding", {"title":"Invalid", "evidence":"unlinked", "status":"open", "draft":"unknown"}]]);
+    let noted = service.ask(&single, (0, 0), Some(&block.id), None, &[], &format!("tools:{calls}"), |_| {}).unwrap();
+    assert_eq!(noted.findings.len(), 1);
+    let calls = json!([["update_finding", {"id":noted.findings[0].id, "evidence":"handled upstream", "status":"withdrawn"}], ["list_findings", {}]]);
+    let revised = service.ask(&single, (0, 0), Some(&planner.id), None, &[], &format!("tools:{calls}"), |_| {}).unwrap();
+    let history = &revised.messages.last().unwrap().text;
+    assert!(history.contains("empty input") && history.contains("handled upstream") && history.contains(&block.id), "{history}");
+    assert_eq!(revised.findings[0].title, "Missing guard");
+
+    origin.write("a", "new logic\n").write("c", "extra\n").commit("revise");
+    origin.publish_pr(1, "s/2");
+    let latest = service.fetch(Stack { prs: vec![pull_request(1, "main", "s/2", &url)], focus: 0, forks: vec![] }).unwrap();
+    let revision = &latest.heads[0];
+    service.notify_walkthroughs(&single, &latest).unwrap();
+    let check = json!([["inspect_delta", {"revision":"HEAD"}], ["inspect_delta", {"revision":revision,"path":"a"}],
+        ["recommend_reload", {"revision":revision,"reason":"The migration changed"}]]);
+    let assessment = service.ask(&single, (0, 0), Some(&block.id), None, &[], &format!("tools:{check}"), |_| {}).unwrap();
+    let text = &assessment.messages.last().unwrap().text;
+    assert!(text.contains("error:") && text.contains("+new logic") && !text.contains("+extra"), "{text}");
+    assert_eq!(assessment.reload.unwrap().revision, *revision);
+    assert_eq!(assessment.walkthrough_head.as_ref(), Some(&single.heads[0]));
+    service.advance_walkthroughs(&single, &latest).unwrap();
+    let updated = service.assistant_threads(&latest).unwrap();
+    let revised = updated.iter().find(|t| t.id == planner.id).unwrap();
+    assert_eq!(revised.changed_blocks, [block.id.clone()]);
+    assert_eq!(revised.block_ids[0], block.id);
+    assert_eq!(revised.plan.as_ref().unwrap().blocks.len(), 2);
+    let retained = updated.iter().find(|t| t.id == block.id).unwrap();
+    assert_eq!(retained.walkthrough_head.as_ref(), Some(revision));
+    assert_eq!(retained.messages.len(), assessment.messages.len());
+    assert!(retained.reload.is_none());
+    assert!(service.ask(&single, (0, 0), Some(&block.id), None, &[], "stale", |_| panic!()).is_err());
+    assert!(service.reset_walkthrough_session(&block.id).is_err());
+    let failed = service.ask(&latest, (0, 0), Some(&block.id), None, &[], "fail", |_| {}).unwrap();
+    assert!(failed.messages.last().unwrap().error);
+    service.reset_walkthrough_session(&block.id).unwrap();
+    let fresh = service.ask(&latest, (0, 0), Some(&block.id), None, &[], "continue", |_| {}).unwrap();
+    assert_eq!(fresh.findings, retained.findings);
+    assert_eq!(fresh.messages.len(), failed.messages.len() + 2);
+    assert!(!fresh.messages.last().unwrap().error);
 }

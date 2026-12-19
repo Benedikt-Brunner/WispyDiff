@@ -464,6 +464,18 @@ async fn suggested_comment_opens_its_diff_card_and_only_acceptance_creates_a_dra
         let drafts = &ui.session.read(cx).drafts;
         drafts.len() == 1 && drafts[0].draft.id == *id && drafts[0].draft.is_pending()
     }).await;
+    let assistant = panel(&ui, cx);
+    cx.update_window(ui.window, |_, window, cx| assistant.update(cx, |p, cx| p.focus_question(window, cx))).unwrap();
+    let proposal = ask(&ui, cx, r#"tools:[["list_drafts",{}],["propose_draft_change",{"ref":"d1","action":"edit","reason":"Clarify the edge case","body":"Check zero capacity."}]]"#).await;
+    assert_eq!(proposal.messages.last().unwrap().comments[0].error, None);
+    ui.wait(cx, "proposed edit leaves draft unchanged", |cx| {
+        ui.session.read(cx).drafts.iter().any(|d| d.draft.id == *id && d.draft.change.is_some() && d.draft.body == "Check this case.")
+    }).await;
+    ui.frame(cx);
+    click_element(&ui, cx, &format!("draft-change-true-{id}"));
+    ui.wait(cx, "reviewer applied edit", |cx| {
+        ui.session.read(cx).drafts.iter().any(|d| d.draft.id == *id && d.draft.change.is_none() && d.draft.body == "Check zero capacity.")
+    }).await;
     ui.close(cx).await;
 }
 

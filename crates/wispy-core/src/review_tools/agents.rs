@@ -3,7 +3,25 @@
 use serde_json::{json, Value};
 
 use super::{string, ReviewTools, Tool};
-use crate::assistant::{AgentMessage, Thread, WalkthroughRole};
+use crate::assistant::{AgentMessage, Finding, Thread, WalkthroughRole};
+
+pub(super) fn finding_tools() -> [Tool; 2] {
+    [
+        Tool {
+            name: "list_findings",
+            description: "Read this walkthrough's evidence in chronological order. The last entry per ID is the current assessment.",
+            input_schema: json!({"type":"object", "properties":{}}),
+        },
+        Tool {
+            name: "update_finding",
+            description: "Record a finding with a title, or append evidence to an existing ID. Optionally link a draft ref or proposal ID. Withdrawing a finding leaves comments unchanged.",
+            input_schema: json!({"type":"object", "properties":{
+                "id":{"type":"string"}, "title":{"type":"string"}, "draft":{"type":"string"},
+                "evidence":{"type":"string"}, "status":{"enum":["open","withdrawn"]}
+            }, "required":["status","evidence"]}),
+        },
+    ]
+}
 
 pub(super) fn tools() -> [Tool; 3] {
     [
@@ -30,6 +48,49 @@ pub(super) fn tools() -> [Tool; 3] {
 }
 
 impl ReviewTools<'_> {
+    pub(super) fn finding_tool(&self, name: &str, args: &Value) -> Result<String, String> {
+        let threads = self.service.agent_threads(self.snapshot).map_err(|e| e.to_string())?;
+        let mut history: Vec<_> = threads.iter().filter(|(t, _)| t.walkthrough.is_some()
+            && t.prs == self.caller.prs && t.walkthrough_head == self.caller.walkthrough_head)
+            .flat_map(|(t, _)| t.findings.iter().map(move |f| (&t.id, f))).collect();
+        history.sort_by_key(|(_, f)| f.at);
+        let drafts = self.service.shown_drafts(self.snapshot).map_err(|e| e.to_string())?;
+        if name == "list_findings" {
+            let entries: Vec<_> = history.iter().map(|(agent, f)| {
+                let status = f.draft.as_ref().map(|id| drafts.iter().find(|d| d.draft.id == *id)
+                    .map_or(json!("no longer pending"), |d| json!(d.draft.status)));
+                json!({"agent_id":agent, "finding":f, "comment_status":status})
+            }).collect();
+            return Ok(Value::Array(entries).to_string());
+        }
+        let status = string(args, "status")?;
+        let evidence = string(args, "evidence")?;
+        if !matches!(status.as_str(), "open" | "withdrawn") || evidence.trim().is_empty() || evidence.len() > 16384 {
+            return Err("provide evidence up to 16 KiB and status open or withdrawn".into());
+        }
+        let (id, title, mut draft) = if args.get("id").is_some() {
+            let id = string(args, "id")?;
+            let (_, last) = history.iter().rev().find(|(_, f)| f.id == id).ok_or("unknown finding")?;
+            (id, last.title.clone(), last.draft.clone())
+        } else {
+            let title = string(args, "title")?;
+            if title.trim().is_empty() || title.len() > 512 || status != "open" { return Err("start with an open finding and a short title".into()); }
+            (crate::drafts::new_id(), title, None)
+        };
+        if args.get("draft").is_some() {
+            let link = string(args, "draft")?;
+            let state = self.lock();
+            let target = state.0.iter().find(|r| r.name == link).map_or(&link, |r| &r.draft);
+            if !drafts.iter().any(|d| d.draft.id == *target) { return Err("unknown draft or proposal".into()); }
+            draft = Some(target.clone());
+        }
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as i64;
+        let finding = Finding { id, title, evidence, status, draft, at };
+        let reply = json!(finding).to_string();
+        self.service.record_finding(&self.caller.id, finding).map_err(|e| e.to_string())?;
+        Ok(reply)
+    }
+
     pub(super) fn agent_tool(&self, name: &str, args: &Value) -> Result<String, String> {
         let threads = self.service.agent_threads(self.snapshot).map_err(|e| e.to_string())?;
         let mut agents = Vec::new();
@@ -79,7 +140,7 @@ impl ReviewTools<'_> {
             return Err("provide nonempty text up to 16 KiB".into());
         }
         let intent = string(args, "intent")?;
-        let mut message = AgentMessage { chains: self.chains.clone(), sender: self.caller.id.clone(), recipient: id, text, intent, original_message_id: None, original_text: None };
+        let mut message = AgentMessage { seq: 0, chains: self.chains.clone(), sender: self.caller.id.clone(), recipient: id, text, intent, original_message_id: None, original_text: None };
         match message.intent.as_str() {
             "information" | "suggestion" => {}
             "user_request" => {

@@ -454,6 +454,28 @@ impl DiffViewer {
                     .when(draft.status == DraftStatus::Posting, |d| d.child(status_badge("sending…", BadgeKind::Plain, cx))),
             )
             .child(body)
+            .when_some(draft.change.as_ref(), |d, change| {
+                let action = if change.body.is_some() { "Apply edit" } else { "Remove draft" };
+                d.child(div().flex().flex_col().gap(u(6.)).p(u(8.)).border_l_2().border_color(p.accent)
+                    .child(div().text_color(p.accent).child(if change.body.is_some() { "Suggested edit" } else { "Suggested removal" }))
+                    .child(change.reason.clone())
+                    .when_some(change.body.as_ref(), |d, text| d.child(crate::markdown::markdown(SharedString::from(format!("proposed-{}", change.id)), text, true, &opts)))
+                    .child(div().flex().gap(u(6.)).children([(true, action), (false, "Dismiss")].into_iter().map(|(apply, label)| {
+                        let (draft, change) = (id.clone(), change.id.clone());
+                        button(label, apply, cx).id(SharedString::from(format!("draft-change-{apply}-{id}")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let task = this.backend.decide_draft_change(draft.clone(), change.clone(), apply);
+                                let session = this.session.clone();
+                                cx.spawn(async move |_, cx| {
+                                    let result = task.await;
+                                    let _ = session.update(cx, |s, cx| {
+                                        if let Err(err) = result { s.error = Some(err); }
+                                        s.refresh_drafts(cx);
+                                    });
+                                }).detach();
+                            })).test_support()
+                    }))))
+            })
             .when(draft.status == DraftStatus::Failed, |d| {
                 d.child(div().text_size(u(12.)).text_color(p.del_fg).child(format!("GitHub rejected this: {}", draft.error.clone().unwrap_or_default())))
             })

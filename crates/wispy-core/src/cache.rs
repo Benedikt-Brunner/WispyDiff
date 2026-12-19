@@ -5,7 +5,7 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::assistant::AgentMessage;
-use crate::drafts::Draft;
+use crate::drafts::{Draft, DraftAction, DraftStatus};
 use crate::error::{Error, Result};
 use crate::github::ReviewThread;
 use crate::highlight::Seg;
@@ -106,6 +106,12 @@ impl Cache {
              );
              CREATE INDEX IF NOT EXISTS messages_from ON agent_messages(sender);
              CREATE INDEX IF NOT EXISTS messages_to ON agent_messages(recipient);
+             CREATE TABLE IF NOT EXISTS proposal_decisions (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 recipient TEXT NOT NULL,
+                 feedback TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS decisions_to ON proposal_decisions(recipient);
              CREATE TABLE IF NOT EXISTS agent_turns (
                  chain TEXT PRIMARY KEY,
                  turns INTEGER NOT NULL
@@ -257,11 +263,15 @@ impl Cache {
 
     /// Read and change a single draft under the same writer lock, including ownership checks.
     /// A change returning None deletes it. A missing draft is never recreated.
-    pub(crate) fn change_draft(&self, id: &str, change: impl FnOnce(Option<Draft>) -> Result<Option<Draft>>) -> Result<Option<Draft>> {
+    pub(crate) fn change_draft(&self, id: &str, action: DraftAction, change: impl FnOnce(Option<Draft>) -> Result<Option<Draft>>) -> Result<Option<Draft>> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let data: Option<String> = tx.query_row("SELECT data FROM drafts WHERE id = ?1", [id], |row| row.get(0)).optional()?;
-        let current = data.map(|d| serde_json::from_str(&d).map_err(Error::codec)).transpose()?;
+        let current: Option<Draft> = data.map(|d| serde_json::from_str(&d).map_err(Error::codec)).transpose()?;
+        // Roll back the feedback too if the change fails its version or ownership check.
+        if let Some((recipient, feedback)) = current.as_ref().and_then(|d| d.decision(action)) {
+            tx.execute("INSERT INTO proposal_decisions (recipient, feedback) VALUES (?1, ?2)", params![recipient, feedback])?;
+        }
         let changed = change(current)?;
         if let Some(draft) = &changed {
             if draft.auto_owner.is_some() && Self::duplicate(&tx, draft)?.is_some() {
@@ -276,7 +286,7 @@ impl Cache {
     }
 
     pub fn delete_draft(&self, id: &str) -> Result<()> {
-        self.conn().execute("DELETE FROM drafts WHERE id = ?1", [id])?;
+        self.change_draft(id, DraftAction::Delete, |_| Ok(None))?;
         Ok(())
     }
 
@@ -395,7 +405,7 @@ impl Cache {
         self.conn().execute(
             "INSERT INTO agent_messages (sender, recipient, data) SELECT ?1, ?2, ?3
              WHERE NOT ?4 OR NOT EXISTS (SELECT 1 FROM agent_messages WHERE sender = ?1 AND recipient = ?2)",
-            params![message.sender, message.recipient, data, message.sender.starts_with("revision:")],
+            params![message.sender, message.recipient, data, message.sender.starts_with("revision:") || message.sender.starts_with("github:")],
         )?;
         Ok(())
     }
@@ -434,7 +444,8 @@ impl Cache {
         thread.agent_messages.clear();
         thread.pending_mail = 0;
         while let Some(row) = rows.next()? {
-            let message: AgentMessage = serde_json::from_str(&row.get::<_, String>(2)?).map_err(Error::codec)?;
+            let mut message: AgentMessage = serde_json::from_str(&row.get::<_, String>(2)?).map_err(Error::codec)?;
+            message.seq = row.get(0)?;
             if message.recipient == thread.id && !row.get::<_, bool>(1)? { thread.pending_mail = row.get(0)?; }
             thread.agent_messages.push(message);
         }
@@ -442,11 +453,70 @@ impl Cache {
     }
 
     pub fn put_assistant_thread(&self, thread: &crate::assistant::Thread) -> Result<()> {
-        self.save_turn(thread, 0)
+        self.save_turn(thread, 0, 0)
+    }
+
+    pub(crate) fn archive_walkthrough(&self, threads: &[crate::assistant::Thread]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for t in threads {
+            let data = serde_json::to_string(t).map_err(Error::codec)?;
+            tx.execute("UPDATE assistant_threads SET data = ?2 WHERE id = ?1", params![t.id, data])?;
+            for id in std::iter::once(&t.id).chain(&t.block_ids) {
+                tx.execute("UPDATE agent_messages SET delivered = 1 WHERE recipient = ?1 OR sender = ?1", [id])?;
+                tx.execute("DELETE FROM proposal_decisions WHERE recipient = ?1", [id])?;
+            }
+        }
+        // A turn interrupted before its transcript was saved may still have written proposals.
+        if let Some(first) = threads.first() {
+            let archived: std::collections::HashSet<_> = threads.iter().map(|t| &t.id).collect();
+            let mut stmt = tx.prepare("SELECT data FROM drafts WHERE repo = ?1")?;
+            let rows = stmt.query_map([&first.repo], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for data in rows {
+                let mut draft: Draft = serde_json::from_str(&data).map_err(Error::codec)?;
+                if draft.status == DraftStatus::Suggested && draft.auto_owner.as_ref().is_some_and(|id| archived.contains(id)) {
+                    tx.execute("DELETE FROM drafts WHERE id = ?1", [&draft.id])?;
+                } else if draft.change.as_ref().is_some_and(|c| archived.contains(&c.author)) {
+                    draft.change = None;
+                    Self::write_draft(&tx, &draft)?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn advance_walkthroughs(&self, threads: &[crate::assistant::Thread]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for thread in threads {
+            let data = serde_json::to_string(thread).map_err(Error::codec)?;
+            tx.execute("UPDATE assistant_threads SET data = ?2 WHERE id = ?1", params![thread.id, data])?;
+            for id in std::iter::once(&thread.id).chain(&thread.block_ids) {
+                tx.execute("DELETE FROM agent_messages WHERE recipient = ?1 AND sender LIKE 'revision:%'", [id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Kept separate from the mailbox: a reviewer decision never schedules a turn.
+    pub(crate) fn pending_decisions(&self, id: &str) -> Result<(i64, String)> {
+        let conn = self.reader()?;
+        let mut stmt = conn.prepare("SELECT seq, feedback FROM proposal_decisions WHERE recipient = ?1 ORDER BY seq")?;
+        let mut rows = stmt.query([id])?;
+        let mut through = 0;
+        let mut feedback = String::new();
+        while let Some(row) = rows.next()? {
+            through = row.get(0)?;
+            feedback.push_str(&row.get::<_, String>(1)?);
+            feedback.push('\n');
+        }
+        Ok((through, feedback))
     }
 
     /// Acknowledge only the batch this turn saw, atomically with its answer.
-    pub(crate) fn save_turn(&self, thread: &crate::assistant::Thread, through: i64) -> Result<()> {
+    pub(crate) fn save_turn(&self, thread: &crate::assistant::Thread, through: i64, decisions_through: i64) -> Result<()> {
         let data = serde_json::to_string(thread).map_err(Error::codec)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -456,6 +526,9 @@ impl Cache {
         )?;
         if through > 0 {
             tx.execute("UPDATE agent_messages SET delivered = 1 WHERE recipient = ?1 AND seq <= ?2", params![thread.id, through])?;
+        }
+        if decisions_through > 0 {
+            tx.execute("DELETE FROM proposal_decisions WHERE recipient = ?1 AND seq <= ?2", params![thread.id, decisions_through])?;
         }
         tx.commit()?;
         Ok(())

@@ -23,6 +23,75 @@ async fn click_element(ui: &Ui, cx: &mut TestAppContext, id: &'static str) {
 }
 
 #[gpui_kit::test]
+async fn regenerate_archives_discussions_and_unaccepted_suggestions(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 5).await;
+    ui.focus_diff(cx);
+    ui.keys(cx, "shift-w");
+    let panel = ui.session.read_with(cx, |s, _| s.walkthrough.current().unwrap());
+    ui.wait(cx, "proposal ready", |cx| panel.read(cx).threads.len() == 2 && ui.session.read(cx).drafts.iter().any(|d| d.draft.status == DraftStatus::Suggested)).await;
+    let old = panel.read_with(cx, |p, _| p.active.clone());
+    let proposal = ui.session.read_with(cx, |s, _| s.drafts.iter().find(|d| d.draft.status == DraftStatus::Suggested).unwrap().draft.id.clone());
+    click_element(&ui, cx, "walkthrough-regenerate").await;
+    click_element(&ui, cx, "regenerate-cancel").await;
+    assert_eq!(panel.read_with(cx, |p, _| p.active.clone()), old);
+    click_element(&ui, cx, "walkthrough-regenerate").await;
+    click_element(&ui, cx, "regenerate-confirm").await;
+    ui.wait(cx, "new plan with a new proposal", |cx| {
+        let p = panel.read(cx);
+        p.active != old && p.threads.len() == 2 && ui.session.read(cx).drafts.iter().any(|d| d.draft.status == DraftStatus::Suggested && d.draft.id != proposal)
+    }).await;
+    assert!(ui.session.read_with(cx, |s, _| s.drafts.iter().all(|d| d.draft.id != proposal)));
+    click_element(&ui, cx, "walkthrough-history").await;
+    click_element(&ui, cx, "history-prev").await;
+    click_element(&ui, cx, "history-back").await;
+    assert_ne!(panel.read_with(cx, |p, _| p.active.clone()), old);
+    ui.close(cx).await;
+}
+
+#[gpui_kit::test]
+async fn reviewed_block_keeps_its_mark_when_new_evidence_arrives(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    ui.focus_diff(cx);
+    ui.keys(cx, "shift-w");
+    click_element(&ui, cx, "walkthrough-block-0").await;
+    let panel = ui.session.read_with(cx, |s, _| s.walkthrough.current().unwrap());
+    click_element(&ui, cx, "walkthrough-stay").await;
+    assert!(ui.session.read_with(cx, |s, _| s.viewed.is_empty()));
+    click_element(&ui, cx, "mark-covered").await;
+    click_element(&ui, cx, "walkthrough-stay").await;
+    ui.wait(cx, "only covered files viewed", |cx| {
+        let s = ui.session.read(cx);
+        let files = &s.shown.as_ref().unwrap().view.summary.files;
+        s.is_viewed(&files[0].content_key) && !s.is_viewed(&files.last().unwrap().content_key)
+    }).await;
+    cx.update_window(ui.window, |_, window, cx| panel.update(cx, |p, cx| p.focus_question(window, cx))).unwrap();
+    let path = ui.session.read_with(cx, |s, _| s.shown.as_ref().unwrap().view.summary.files[0].path.clone());
+    let calls = serde_json::json!([["add_draft_comment", {"path":path,"body":"Check empty input"}],
+        ["update_finding", {"title":"Guard","evidence":"empty input","status":"open","draft":"d1"}]]);
+    ui.input(cx, &format!("tools:{calls}"));
+    ui.keys(cx, "enter");
+    click_element(&ui, cx, "ack-finding").await;
+    click_element(&ui, cx, "walkthrough-overview").await;
+    click_element(&ui, cx, "findings").await;
+    click_element(&ui, cx, "finding-block").await;
+    let pr = ui.session.read_with(cx, |s, _| s.drafts.iter().find(|d| d.draft.body == "Check empty input").unwrap().draft.pr);
+    ui.focus_diff(cx);
+    ui.keys(cx, "r");
+    ui.wait(cx, "sheet ready", |cx| ui.app.read(cx).sheet.as_ref().is_some_and(|s| !s.read(cx).listed().is_empty())).await;
+    let index = ui.app.read_with(cx, |app, cx| app.sheet.as_ref().unwrap().read(cx).listed().iter().position(|n| *n == pr).unwrap());
+    let summary = ui.shown(cx, ("walkthrough-summary", index)).unwrap();
+    ui.click(cx, summary.bounds().center());
+    ui.frame(cx);
+    assert!(ui.shown(cx, ("walkthrough-summary", index)).is_none(), "never overwrite a nonempty summary");
+    assert!(ui.app.read_with(cx, |app, cx| app.sheet.as_ref().unwrap().read(cx).focused() == Some(pr)));
+    ui.close(cx).await;
+}
+
+#[gpui_kit::test]
 async fn step_through_ranges_and_resume_at_the_last_location(cx: &mut TestAppContext) {
     let f = Fixture::new();
     let ui = Ui::mount(cx, &f);
@@ -47,6 +116,51 @@ async fn step_through_ranges_and_resume_at_the_last_location(cx: &mut TestAppCon
     click_element(&ui, cx, "walkthrough-overview").await;
     click_element(&ui, cx, "walkthrough-block-0").await;
     assert_eq!(diff.read_with(cx, |d, _| d.flash.unwrap().from), next.from);
+    ui.close(cx).await;
+}
+
+#[gpui_kit::test]
+async fn block_publishes_stops_without_moving_the_reader(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    ui.focus_diff(cx);
+    ui.keys(cx, "shift-w");
+    click_element(&ui, cx, "walkthrough-block-0").await;
+    let panel = ui.session.read_with(cx, |s, _| s.walkthrough.current().unwrap());
+    ui.wait(cx, "both blocks prepared", |cx| panel.read(cx).threads.len() == 3).await;
+    let plan = panel.read_with(cx, |p, _| p.threads.iter().find_map(|t| t.plan.clone()).unwrap());
+    let files = &plan.blocks[0].files;
+    let mut narrower = json!(files[0]);
+    narrower["end_line"] = narrower["start_line"].clone();
+    let stops = json!([files[1], narrower]);
+    let calls = json!([
+        ["set_locations", {"locations": stops}],
+        ["set_locations", {"locations": [files[0].path()]}],
+        ["set_locations", {"locations": [files[0], plan.blocks[1].files[0]]}],
+        ["set_locations", {"locations": [files[0], files[0]]}],
+        ["set_locations", {"locations": []}]
+    ]);
+    click_element(&ui, cx, "walkthrough-location").await;
+    let diff = ui.diff(cx);
+    let before = diff.read_with(cx, |d, _| d.flash.unwrap());
+    cx.update_window(ui.window, |_, window, cx| {
+        panel.update(cx, |p, cx| p.focus_question(window, cx));
+    }).unwrap();
+    ui.input(cx, &format!("tools:{calls}"));
+    ui.keys(cx, "enter");
+    ui.wait(cx, "stops published", |cx| panel.read(cx).threads.iter().any(|t| t.messages.len() == 4)).await;
+    panel.read_with(cx, |p, _| {
+        let block = p.threads.iter().find(|t| Some(&t.id) == p.active.as_ref()).unwrap();
+        assert_eq!(json!(block.locations), stops);
+        assert_eq!(block.messages[3].text.matches("set_locations: error:").count(), 4);
+    });
+    assert!(diff.read_with(cx, |d, _| d.flash.is_none_or(|r| r == before)));
+    click_element(&ui, cx, "walkthrough-location").await;
+    assert_eq!(diff.read_with(cx, |d, _| d.flash.unwrap().from), before.to);
+    click_element(&ui, cx, "location-next").await;
+    assert_eq!(diff.read_with(cx, |d, _| d.flash.unwrap().to), before.from);
     ui.close(cx).await;
 }
 
@@ -161,6 +275,11 @@ async fn leaving_a_streaming_block_keeps_its_turn_and_does_not_steal_focus(cx: &
             && t.messages[4].role == "system" && t.messages[5].text == "Assessed 2 updates.")
     }).await;
     assert_eq!(panel.read_with(cx, |p, _| p.active.clone()), Some(second));
+    click_element(&ui, cx, "walkthrough-overview").await;
+    click_element(&ui, cx, "walkthrough-activity").await;
+    click_element(&ui, cx, "Earlier").await;
+    click_element(&ui, cx, "activity-to").await;
+    assert_eq!(panel.read_with(cx, |p, _| p.active.clone()), Some(first));
     ui.close(cx).await;
 }
 
@@ -189,6 +308,30 @@ async fn background_repository_request_opens_the_waiting_block(cx: &mut TestAppC
     ui.wait(cx, "request resolved", |cx| panel.read(cx).testing_pending_text().is_none()).await;
     click_element(&ui, cx, "walkthrough-overview").await;
     assert!(ui.shown(cx, "walkthrough-access").is_none());
+    ui.close(cx).await;
+}
+
+#[gpui_kit::test]
+async fn block_can_wake_the_idle_assistant_without_changing_panel(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    ui.focus_diff(cx);
+    ui.keys(cx, "a");
+    let normal = ui.session.read_with(cx, |s, _| s.assistant.current().unwrap());
+    ui.input(cx, "say:Ready");
+    ui.keys(cx, "enter");
+    ui.wait(cx, "ordinary chat", |cx| normal.read(cx).active.is_some()).await;
+    let id = normal.read_with(cx, |p, _| p.active.clone().unwrap());
+    click_element(&ui, cx, "walkthrough-button").await;
+    click_element(&ui, cx, "walkthrough-block-0").await;
+    let panel = ui.session.read_with(cx, |s, _| s.walkthrough.current().unwrap());
+    ui.wait(cx, "prepared", |cx| panel.read(cx).threads.len() == 3).await;
+    cx.update_window(ui.window, |_, window, cx| panel.update(cx, |p, cx| p.focus_question(window, cx))).unwrap();
+    ui.input(cx, &format!(r#"tools:[["send_message",{{"agent_id":"{id}","text":"Check the guard","intent":"information"}}]]"#));
+    ui.keys(cx, "enter");
+    ui.wait(cx, "assistant received message", |cx| normal.read(cx).threads.iter().any(|t| t.id == id && t.messages.last().unwrap().text == "Assessed 1 updates.")).await;
+    assert_eq!(ui.diff(cx).read_with(cx, |d, _| d.assistant.clone()), Some(panel));
     ui.close(cx).await;
 }
 
@@ -248,5 +391,13 @@ async fn new_commits_reach_planner_and_block_without_reloading_the_diff(cx: &mut
     assert!(panel.read_with(cx, |p, _| p.threads.iter().all(|t| t.messages.len() == 4 && t.agent_messages.len() == 1)));
     assert_eq!(panel.read_with(cx, |p, _| p.active.clone()), active);
     assert_eq!(ui.paths(cx), before);
+    assert!(panel.read_with(cx, |p, _| p.threads.iter().all(|t| t.reload.is_some())));
+    assert!(f.log().iter().any(|e| e["tool"] == "inspect_delta" && e["result"].as_str().unwrap().contains("+New review scope")));
+    click_element(&ui, cx, "walkthrough-load").await;
+    ui.wait(cx, "reviewer loaded the new revision", |cx| ui.session.read(cx).newer.is_none()).await;
+    click_element(&ui, cx, "walkthrough-block-1").await;
+    let updated = ui.session.read_with(cx, |s, _| s.walkthrough.current().unwrap());
+    assert!(updated.read_with(cx, |p, _| p.threads.iter().any(|t| Some(&t.id) == active.as_ref() && t.messages.len() == 4
+        && t.plan.as_ref().is_some_and(|plan| plan.blocks[1].files[0].path() == "docs/NOTES.md"))));
     ui.close(cx).await;
 }

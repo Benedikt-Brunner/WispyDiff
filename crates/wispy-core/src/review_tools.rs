@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
-use crate::assistant::{draft_label, draft_listing, draft_ref, ChangedFile, CommentAction, CommentOutcome, DraftRef, WalkthroughPlan, WalkthroughRole};
+use crate::assistant::{draft_label, draft_listing, draft_ref, ChangedFile, CommentAction, CommentOutcome, DraftRef, WalkthroughLocation, WalkthroughPlan, WalkthroughRole};
 use crate::drafts::{DraftKind, DraftStatus};
 use crate::github::Side;
 use crate::mcp::Tool;
@@ -364,50 +364,134 @@ impl<'a> ReviewTools<'a> {
         let name = string(args, "ref")?;
         let body = match action {
             CommentAction::Edit => Some(string(args, "body")?),
+            CommentAction::Propose => match args["action"].as_str() {
+                Some("edit") => Some(string(args, "body")?),
+                Some("delete") if args.get("body").is_none() => None,
+                _ => return Err("use edit with a body, or delete without one".into()),
+            },
             _ => None,
         };
+        let reason = args.get("reason").map(|_| string(args, "reason")).transpose()?;
+        if reason.as_ref().is_some_and(|r| r.trim().is_empty()) || body.as_ref().is_some_and(|b| b.trim().is_empty()) {
+            return Err("provide nonempty text".into());
+        }
         let mut outcome = CommentOutcome { action, path: None, lines: None, target: Some(name.clone()), label: None, body: body.clone(), draft: None, error: None };
-        let result = self.apply_change(&name, body, &mut outcome);
+        let result = self.apply_change(&name, body, reason, &mut outcome);
         self.record(CommentOutcome { error: result.as_ref().err().map(|(why, _)| why.clone()), ..outcome });
         // The agent also hears how to go on.
         result.map_err(|(why, hint)| format!("{why}{hint}"))
     }
 
     /// Err: why (for the reviewer too) and a hint for the agent.
-    fn apply_change(&self, name: &str, body: Option<String>, outcome: &mut CommentOutcome) -> Result<String, (String, &'static str)> {
+    fn apply_change(&self, name: &str, body: Option<String>, reason: Option<String>, outcome: &mut CommentOutcome) -> Result<String, (String, &'static str)> {
         let mut state = self.lock();
-        let Some(known) = state.0.iter_mut().find(|r| r.name == name) else {
-            return Err((format!("there's no draft {name}"), " (list_drafts shows the drafts by ref)"));
+        let (refs, comments) = &mut *state;
+        let known = refs.iter_mut().find(|r| r.name == name);
+        let suggestion = known.is_none();
+        let (id, seen) = if let Some(known) = &known {
+            (known.draft.as_str(), known.seen.as_deref())
+        } else {
+            // Suggestions have IDs, not draft refs. Listing drafts must not forget their text.
+            let history = self.caller.messages.iter().flat_map(|m| &m.comments).chain(comments.iter());
+            let Some(last) = history.rev().find(|c| c.draft.as_deref() == Some(name) && matches!(c.action, CommentAction::Suggest | CommentAction::Edit)) else {
+                return Err((format!("there's no draft {name}"), " (list_drafts shows the drafts by ref)"));
+            };
+            if outcome.action == CommentAction::Propose || reason.is_none() {
+                return Err(("use edit_draft or delete_draft with a reason for a pending suggestion".into(), ""));
+            }
+            (name, last.body.as_deref())
         };
         let mut hint = "";
-        let result = self.service.change_agent_comment(&known.draft, |draft| {
-            let Some(mut draft) = draft.filter(|d| matches!(d.status, DraftStatus::Draft | DraftStatus::Failed)
-                && d.repo == self.snapshot.repo_slug() && self.snapshot.stack.prs.iter().any(|p| p.number == d.pr)) else {
-                return Err(crate::Error::Assistant(format!("{name} is no longer a draft")));
+        let result = self.service.change_agent_comment(id, |draft| {
+            let Some(mut draft) = draft.filter(|d| {
+                let available = match d.status {
+                    DraftStatus::Suggested => suggestion,
+                    DraftStatus::Draft | DraftStatus::Failed => !suggestion,
+                    _ => false,
+                };
+                available && d.repo == self.snapshot.repo_slug() && self.snapshot.stack.prs.iter().any(|p| p.number == d.pr)
+            }) else {
+                let kind = if suggestion { "pending suggestion" } else { "draft" };
+                return Err(crate::Error::Assistant(format!("{name} is no longer a {kind}")));
             };
             outcome.label = Some(draft_label(draft.kind, draft.path.as_deref(), draft.line.map(|end| (draft.start_line.unwrap_or(end), end)), draft.pr));
-            if known.seen.as_deref() != Some(draft.body.as_str()) {
+            if seen != Some(draft.body.as_str()) {
+                if suggestion { return Err(crate::Error::Assistant(format!("suggestion {name} has changed"))); }
                 hint = " (list_drafts shows its text now)";
                 return Err(crate::Error::Assistant(format!("the reviewer changed {name} since you last saw it")));
             }
+            if outcome.action == CommentAction::Propose {
+                let reason = reason.ok_or_else(|| crate::Error::Assistant("provide a reason".into()))?;
+                if !matches!(draft.kind, DraftKind::Line | DraftKind::File) || draft.change.is_some() {
+                    return Err(crate::Error::Assistant("expected a file or line draft without an open proposal".into()));
+                }
+                let id = crate::drafts::new_id();
+                outcome.target = Some(id.clone());
+                draft.change = Some(crate::drafts::DraftChange { id, author: self.caller.id.clone(), reason, body });
+                return Ok(Some(draft));
+            }
             if draft.auto_owner.as_deref() != Some(&self.caller.id) {
-                return Err(crate::Error::Assistant(format!("{name} is protected; propose the change to the reviewer in chat")));
+                if suggestion { return Err(crate::Error::Assistant("only the originating agent can change this suggestion".into())); }
+                return Err(crate::Error::Assistant(format!("{name} is protected; use propose_draft_change for file or line comments")));
+            }
+            if let (Some(reason), Some(label)) = (reason, &mut outcome.label) {
+                label.push_str(&format!(" — {reason}"));
             }
             let Some(body) = body else { return Ok(None) };
+            draft.change = None;
             draft.body = body;
             draft.updated_at = crate::drafts::now();
-            draft.status = DraftStatus::Draft;
+            if !suggestion { draft.status = DraftStatus::Draft; }
             draft.error = None;
             Ok(Some(draft))
         }).map_err(|e| (e.to_string(), hint))?;
-        outcome.draft = Some(known.draft.clone());
+        outcome.draft = Some(id.to_string());
+        let Some(known) = known else {
+            return Ok(if result.is_some() { format!("Updated pending suggestion {name}.") } else { format!("Withdrew suggestion {name}.") });
+        };
         known.seen = result.map(|draft| draft.body);
+        if outcome.action == CommentAction::Propose { return Ok(format!("Proposed change {} to {name}. The draft is unchanged.", outcome.target.as_deref().unwrap())); }
         Ok(if known.seen.is_some() { format!("Updated {name}.") } else { format!("Deleted {name}.") })
     }
 
     /// `path` relative to the checkout.
     fn relative(&self, path: String) -> String {
         path.strip_prefix(&self.checkout).unwrap_or(&path).trim_start_matches("./").to_string()
+    }
+
+    fn validate_locations(locations: &[WalkthroughLocation], changed: &HashMap<&str, &crate::model::FileSummary>) -> Result<(), String> {
+        if locations.is_empty() { return Err("provide at least one location".into()); }
+        let mut seen = HashSet::new();
+        for location in locations {
+            let path = location.path();
+            let Some(file) = changed.get(path) else { return Err(format!("`{path}` isn't changed in this range")) };
+            if !seen.insert(location) { return Err(format!("duplicate location for `{path}`")); }
+            if let WalkthroughLocation::Lines { side, start_line, end_line, .. } = location {
+                let limit = if *side == Side::Left { file.old_lines } else { file.new_lines };
+                if *start_line == 0 || start_line > end_line || *end_line > limit {
+                    return Err(format!("invalid range {start_line}–{end_line}: `{path}` has {limit} lines on the {side:?} side"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn set_locations(&self, args: &Value) -> Result<String, String> {
+        let Some(WalkthroughRole::Block { plan, index }) = &self.caller.walkthrough else {
+            return Err("only a walkthrough block can call set_locations".into());
+        };
+        let locations: Vec<WalkthroughLocation> = serde_json::from_value(args["locations"].clone())
+            .map_err(|_| "provide locations as an array of paths or ranges with path, side (LEFT or RIGHT), start_line and end_line")?;
+        let view = self.view()?;
+        let changed = view.summary.files.iter().map(|f| (f.path.as_str(), f)).collect();
+        Self::validate_locations(&locations, &changed)?;
+        for stop in &locations {
+            if !plan.blocks[*index].files.iter().any(|anchor| anchor.covers(stop)) {
+                return Err(format!("outside your assignment: `{}`. Stay within an assigned path or range on the assigned side.", stop.path()));
+            }
+        }
+        self.service.publish_locations(&self.caller.id, locations).map_err(|e| e.to_string())?;
+        Ok("Block locations saved.".into())
     }
 
     fn set_plan(&self, args: &Value, propose: bool) -> Result<String, String> {
@@ -431,20 +515,9 @@ impl<'a> ReviewTools<'a> {
         let changed: std::collections::HashMap<_, _> = view.summary.files.iter().map(|f| (f.path.as_str(), f)).collect();
         let mut missing: BTreeSet<_> = changed.keys().copied().collect();
         for block in &plan.blocks {
-            let mut seen = HashSet::new();
+            Self::validate_locations(&block.files, &changed)?;
             for location in &block.files {
-                let path = location.path();
-                let Some(file) = changed.get(path) else { return Err(format!("`{path}` isn't changed in this range")) };
-                if !seen.insert(location) {
-                    return Err(format!("duplicate location for `{path}` in `{}`", block.title));
-                }
-                if let crate::assistant::WalkthroughLocation::Lines { side, start_line, end_line, .. } = location {
-                    let limit = if *side == crate::github::Side::Left { file.old_lines } else { file.new_lines };
-                    if *start_line == 0 || start_line > end_line || *end_line > limit {
-                        return Err(format!("invalid range {start_line}–{end_line}: `{path}` has {limit} lines on the {side:?} side; use a plain path for a whole file"));
-                    }
-                }
-                missing.remove(path);
+                missing.remove(location.path());
             }
         }
         for path in &plan.excluded {
@@ -454,6 +527,9 @@ impl<'a> ReviewTools<'a> {
         }
         if !missing.is_empty() {
             return Err(format!("assign or exclude: {}", missing.into_iter().collect::<Vec<_>>().join(", ")));
+        }
+        if plan.exclusion_reasons.len() != plan.excluded.len() || plan.excluded.iter().any(|path| plan.exclusion_reasons.get(path).is_none_or(|reason| reason.trim().is_empty())) {
+            return Err("provide one exclusion_reasons entry per excluded path".into());
         }
         let reason = propose.then(|| string(args, "reason")).transpose()?;
         self.service.publish_plan(&self.caller.id, plan, reason, args["original_message_id"].as_str()).map_err(|e| e.to_string())?;
@@ -542,23 +618,29 @@ impl crate::mcp::Tools for ReviewTools<'_> {
                 input_schema: json!({ "type": "object", "properties": {} }),
             },
             Tool {
+                name: "propose_draft_change",
+                description: "Propose an edit or deletion of a protected line or file draft by ref from list_drafts. Explain why. For edit include the full replacement body. The reviewer can apply or dismiss it in the diff.",
+                input_schema: json!({"type":"object", "properties":{"ref":{"type":"string"},"action":{"enum":["edit","delete"]},"reason":{"type":"string"},"body":{"type":"string"}},"required":["ref","action","reason"]}),
+            },
+            Tool {
                 name: "edit_draft",
-                description: "Replaces the text of your own automatic draft by ref, unless the reviewer touched it.",
+                description: "Correct your untouched automatic draft by ref or your pending suggestion by proposal ID. A suggestion stays pending. Explain why in reason (required for suggestions).",
                 input_schema: json!({
                     "type": "object",
                     "properties": {
                         "ref": { "type": "string", "description": "e.g. \"d3\"" },
                         "body": { "type": "string", "description": "The complete new text, GitHub Markdown." },
+                        "reason": { "type": "string" },
                     },
                     "required": ["ref", "body"],
                 }),
             },
             Tool {
                 name: "delete_draft",
-                description: "Deletes your own automatic draft by ref, unless the reviewer touched it.",
+                description: "Withdraw your untouched automatic draft by ref or your pending suggestion by proposal ID. Explain why in reason (required for suggestions).",
                 input_schema: json!({
                     "type": "object",
-                    "properties": { "ref": { "type": "string", "description": "e.g. \"d3\"" } },
+                    "properties": { "ref": { "type": "string" }, "reason": { "type": "string" } },
                     "required": ["ref"],
                 }),
             },
@@ -579,6 +661,37 @@ impl crate::mcp::Tools for ReviewTools<'_> {
             }
         }
         tools.extend(agents::tools());
+        if self.caller.walkthrough.is_some() {
+            tools.extend(agents::finding_tools());
+            tools.push(Tool {
+                name: "inspect_delta",
+                description: "Compare the loaded checkout with the latest notified revision (full SHA). Optionally limit the patch to a literal path. The checkout stays unchanged.",
+                input_schema: json!({"type":"object", "properties":{"revision":{"type":"string"}, "path":{"type":"string"}}, "required":["revision"]}),
+            });
+            tools.push(Tool {
+                name: "recommend_reload",
+                description: "If the new commits affect this review, explain why the reviewer should load the notified revision. This never switches revisions.",
+                input_schema: json!({"type":"object", "properties":{"revision":{"type":"string"}, "reason":{"type":"string", "maxLength":500}}, "required":["revision","reason"]}),
+            });
+        }
+        let locations = || json!({
+            "type": "array", "minItems": 1, "uniqueItems": true,
+            "description": "Ordered locations. Use a changed path for a whole file or inclusive 1-based ranges from the net diff (LEFT base, RIGHT head). A path can have several ranges.",
+            "items": { "oneOf": [{ "type": "string" }, {
+                "type": "object", "required": ["path", "side", "start_line", "end_line"],
+                "properties": {
+                    "path": { "type": "string" }, "side": { "enum": ["LEFT", "RIGHT"] },
+                    "start_line": { "type": "integer", "minimum": 1 }, "end_line": { "type": "integer", "minimum": 1 }
+                }
+            }] }
+        });
+        if matches!(self.caller.walkthrough, Some(WalkthroughRole::Block { .. })) {
+            tools.push(Tool {
+                name: "set_locations",
+                description: "Replace this block's reading stops without scrolling the diff. Keep each stop inside one assigned file or range, on the assigned side.",
+                input_schema: json!({"type":"object", "properties":{"locations":locations()}, "required":["locations"]}),
+            });
+        }
         if matches!(self.caller.walkthrough, Some(WalkthroughRole::Planner)) {
             let mut schema = json!({
                     "type": "object",
@@ -589,20 +702,12 @@ impl crate::mcp::Tools for ReviewTools<'_> {
                             "properties": {
                                 "title": { "type": "string" },
                                 "description": { "type": "string" },
-                                "files": { "type": "array", "minItems": 1,
-                                    "description": "Ordered locations. Use a changed path for a whole file or inclusive 1-based ranges from the net diff (LEFT base, RIGHT head). A path can have several ranges.",
-                                    "items": { "oneOf": [{ "type": "string" }, {
-                                        "type": "object", "required": ["path", "side", "start_line", "end_line"],
-                                        "properties": {
-                                            "path": { "type": "string" }, "side": { "enum": ["LEFT", "RIGHT"] },
-                                            "start_line": { "type": "integer", "minimum": 1 }, "end_line": { "type": "integer", "minimum": 1 }
-                                        }
-                                    }] }
-                                }
+                                "files": locations()
                             },
                             "required": ["title", "description", "files"]
                         } },
-                        "excluded": { "type": "array", "items": { "type": "string" } }
+                        "excluded": { "type": "array", "items": { "type": "string" } },
+                        "exclusion_reasons": { "type": "object", "description":"Map each excluded path to its reason.", "additionalProperties":{"type":"string"} }
                     },
                     "required": ["goal", "blocks", "excluded"]
                 });
@@ -646,9 +751,31 @@ impl crate::mcp::Tools for ReviewTools<'_> {
     }
 
     fn call(&self, name: &str, args: &Value) -> Result<String, String> {
+        let _version = match name {
+            "wait_for_context" | "request_repository" => None,
+            _ => self.service.current_walkthrough(self.caller).map_err(|e| e.to_string())?,
+        };
         match name {
+            "inspect_delta" | "recommend_reload" => {
+                let revision = string(args, "revision")?;
+                let head = &self.snapshot.heads[self.range.1];
+                let latest = self.caller.agent_messages.iter().rev().find_map(|m| m.sender.strip_prefix("revision:"));
+                if self.caller.walkthrough_head.as_ref() != Some(head) || latest != Some(&revision) || head == &revision {
+                    return Err("expected the latest notified revision for this walkthrough".into());
+                }
+                if name == "inspect_delta" {
+                    let path = args.get("path").map(|_| string(args, "path")).transpose()?;
+                    return self.service.inspect_delta(self.snapshot, head, &revision, path.as_deref()).map_err(|e| e.to_string());
+                }
+                let reason = string(args, "reason")?;
+                if reason.trim().is_empty() || reason.chars().count() > 500 { return Err("provide a reason of 1–500 characters".into()); }
+                self.service.recommend_reload(&self.caller.id, revision, reason).map_err(|e| e.to_string())?;
+                Ok("Recommendation recorded. Only the reviewer can load the revision.".into())
+            }
             "list_agents" | "read_conversation" | "send_message" => self.agent_tool(name, args),
+            "list_findings" | "update_finding" if self.caller.walkthrough.is_some() => self.finding_tool(name, args),
             "set_plan" => self.set_plan(args, false),
+            "set_locations" => self.set_locations(args),
             "propose_plan_change" => self.set_plan(args, true),
             "file_diff" => self.diff(args),
             "pr_files" => self.pr_files(args),
@@ -656,6 +783,7 @@ impl crate::mcp::Tools for ReviewTools<'_> {
             "suggest_draft_comment" => self.add(CommentAction::Suggest, args),
             "list_drafts" => self.list(),
             "edit_draft" => self.change(CommentAction::Edit, args),
+            "propose_draft_change" => self.change(CommentAction::Propose, args),
             "delete_draft" => self.change(CommentAction::Delete, args),
             "wait_for_context" => self.wait_for_context(args),
             "request_repository" => self.request_repository(args),

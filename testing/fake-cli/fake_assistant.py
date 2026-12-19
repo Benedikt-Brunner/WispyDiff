@@ -63,6 +63,12 @@ def main(provider):
     if "Automatic follow-up, no new reviewer instruction." in prompt:
         mail = json.loads(prompt.splitlines()[0].split(": ", 1)[1])
         answer = f"Assessed {len(mail)} updates."
+        revisions = [m["sender"].removeprefix("revision:") for m in mail if m["sender"].startswith("revision:")]
+        if revisions:
+            tools = Tools(provider, args)
+            ok, patch = tools.call("inspect_delta", {"revision": revisions[-1]})
+            if ok and patch:
+                tools.call("recommend_reload", {"revision": revisions[-1], "reason": "The new patch changes the review scope."})
         if mail[0]["text"] == "relay":
             Tools(provider, args).call("send_message", {
                 "agent_id": mail[0]["sender"], "text": "relay", "intent": "information",

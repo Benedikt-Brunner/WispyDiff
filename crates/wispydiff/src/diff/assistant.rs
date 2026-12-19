@@ -104,6 +104,7 @@ pub enum AssistantPanelEvent {
     OpenRef(CodeRef),
     OpenComment(String),
     ScopeBlock(Option<(String, Vec<String>)>),
+    ViewedFiles(HashSet<String>),
     WalkLocation(wispy_core::assistant::WalkthroughLocation),
     SwitchPanel,
     DraftsChanged,
@@ -145,6 +146,9 @@ impl Session {
                 panel.update(cx, |panel, cx| {
                     for thread in &mut panel.threads {
                         if let Some(fresh) = threads.iter().find(|t| t.id == thread.id && t.agent_messages.len() > thread.agent_messages.len()) {
+                            if panel.walk.is_none() && fresh.pending_mail > thread.pending_mail {
+                                panel.new_mail.insert(thread.id.clone());
+                            }
                             thread.agent_messages.clone_from(&fresh.agent_messages);
                             thread.pending_mail = fresh.pending_mail;
                             cx.notify();
@@ -190,6 +194,7 @@ pub struct AssistantPanel {
     /// They stay when another conversation is shown, and go with the question.
     pub attached: Vec<AskedLines>,
     pub active: Option<String>,
+    new_mail: HashSet<String>,
     expanded_mail: Option<usize>,
     note: Option<String>,
     pub threads: Vec<Thread>,
@@ -295,7 +300,7 @@ pub fn attach(viewer: &mut DiffViewer, window: &mut Window, cx: &mut Context<Dif
             this.open_ref(code_ref, window, cx);
         }
         AssistantPanelEvent::OpenComment(id) => this.open_comment(id, cx),
-        AssistantPanelEvent::ScopeBlock(_) | AssistantPanelEvent::WalkLocation(_) => unreachable!("only walkthroughs select blocks"),
+        AssistantPanelEvent::ScopeBlock(_) | AssistantPanelEvent::ViewedFiles(_) | AssistantPanelEvent::WalkLocation(_) => unreachable!("only walkthroughs select blocks"),
         AssistantPanelEvent::SwitchPanel => this.open_walkthrough(window, cx),
         AssistantPanelEvent::DraftsChanged => this.session.update(cx, |s, cx| s.refresh_drafts(cx)),
         // New threads: the gutter markers change.
@@ -321,7 +326,10 @@ pub fn sync_view(viewer: &DiffViewer, panel: &Entity<AssistantPanel>, cx: &mut A
 /// Closes the panel for this stack's repo (it lives on, hidden).
 pub fn forget_open(session: &Entity<Session>, prs: &[PullRequest], cx: &mut App) {
     if let Some(repo) = prs.first().map(|p| p.base_repo.clone()) {
-        session.update(cx, |s, _| s.assistant.open.remove(&repo));
+        session.update(cx, |s, _| {
+            s.walkthrough.open.remove(&repo);
+            s.assistant.open.remove(&repo);
+        });
     }
 }
 
@@ -337,7 +345,10 @@ fn view_inputs(viewer: &DiffViewer) -> (String, usize, usize, Vec<String>, Vec<S
 /// window when it's detached (returns whether it's in the sidebar).
 pub fn open(viewer: &mut DiffViewer, panel: &Entity<AssistantPanel>, lines: Option<AskedLines>, thread: Option<String>, window: &mut Window, cx: &mut Context<DiffViewer>) -> bool {
     let repo = viewer.prs[0].base_repo.clone();
-    viewer.session.update(cx, |s, _| s.assistant.open.insert(repo));
+    viewer.session.update(cx, |s, _| {
+        s.walkthrough.open.remove(&repo);
+        s.assistant.open.insert(repo);
+    });
     let prs: Vec<u64> = viewer.prs.iter().map(|p| p.number).collect();
     sync_view(viewer, panel, cx);
     let docked = !detached(cx);
@@ -466,6 +477,7 @@ impl AssistantPanel {
             asked: HashSet::new(),
             attached: Vec::new(),
             active: None,
+            new_mail: HashSet::new(),
             expanded_mail: None,
             note: None,
             threads: Vec::new(),
@@ -501,7 +513,7 @@ impl AssistantPanel {
         let subscriptions = vec![cx.subscribe_in(&question, window, |this, _, event: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { shift: false, .. } = event {
                 this.send(window, cx);
-            } else if matches!(event, InputEvent::Change) && this.walk.is_some() && this.question.read(cx).value().is_empty() {
+            } else if matches!(event, InputEvent::Change) && this.question.read(cx).value().is_empty() {
                 this.wake_agents(cx);
             }
         })];
@@ -539,6 +551,7 @@ impl AssistantPanel {
         self.follow = None;
         self.placeholder_stale = true;
         self.scroll.scroll_to_bottom();
+        if self.walk.is_none() { self.wake_agents(cx); }
         cx.notify();
     }
 
@@ -598,6 +611,7 @@ impl AssistantPanel {
             self.attached.clear();
         }
         if new_stack {
+            self.new_mail.clear();
             self.resume = true;
             self.load_threads(cx);
         } else if moved {
@@ -852,7 +866,7 @@ impl AssistantPanel {
             } else {
                 self.walk.as_mut().unwrap().background.insert(id.clone(), pending);
             }
-            (Some(id.clone()), thread.walkthrough.clone())
+            (thread.walkthrough.as_ref().map(|_| id.clone()), thread.walkthrough.clone())
         } else {
             self.pending = Some(pending);
             (self.walk_agent().map(str::to_owned), self.walk.as_ref().map(|walk| walk.role.clone()))
@@ -937,7 +951,7 @@ impl AssistantPanel {
                 }
                 cx.notify();
                 if background.is_none() { this.pending = None; }
-                if this.walk.is_some() { this.turn_finished(&turn, cx); }
+                if this.walk.is_some() { this.turn_finished(&turn, cx); } else { this.wake_agents(cx); }
                 if background.is_some() { return; }
                 if first_plan { this.prepare_ahead(0, cx); }
                 // A list read while the answer was streaming lacks it.
@@ -1084,6 +1098,42 @@ impl AssistantPanel {
         opts
     }
 
+    fn reload_advice(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let planner = self.planner()?;
+        let session = self.session.upgrade()?;
+        let state = session.read(cx);
+        let new = state.newer.as_ref()?;
+        let index = new.prs.iter().position(|p| Some(&p.number) == planner.prs.last())?;
+        let revision = &new.snapshot.heads[index];
+        let key = format!("walkthrough.{}.later", planner.id);
+        if settings::get::<String>(cx, &key).as_ref() == Some(revision) { return None; }
+        let mut reasons = Vec::new();
+        for thread in &self.threads {
+            if thread.id != planner.id && !planner.block_ids.contains(&thread.id) { continue; }
+            if let Some(advice) = thread.reload.as_ref().filter(|a| &a.revision == revision) {
+                if !reasons.contains(&advice.reason) { reasons.push(advice.reason.clone()); }
+            }
+        }
+        if reasons.is_empty() { return None; }
+        let url = format!("https://github.com/{}/compare/{}...{}", planner.repo, planner.walkthrough_head.as_ref()?, revision);
+        let revision = revision.clone();
+        let p = palette(cx).clone();
+        Some(div().flex().flex_col().p(u(10.)).gap(u(6.)).bg(p.bg_elevated).border_b_1().border_color(p.border)
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("New commits affect this review"))
+            .child(div().id("reload-reasons").max_h(u(84.)).overflow_y_scroll().text_size(u(12.)).child(reasons.join("\n")))
+            .child(div().flex().flex_wrap().gap(u(6.))
+                .child(button("Load latest", true, cx).id("walkthrough-load").on_click(cx.listener(move |_, _, _, cx| {
+                    session.update(cx, |s, cx| s.load_newer(cx));
+                })).test_support())
+                .child(button("Later", false, cx).id("walkthrough-later").on_click(cx.listener(move |_, _, _, cx| {
+                    settings::set(cx, &key, &revision);
+                    cx.notify();
+                })).test_support())
+                .child(button("View changes ↗", false, cx).id("walkthrough-compare").on_click(cx.listener(move |this, _, _, cx| {
+                    if let Err(e) = this.backend.open_url(url.clone()) { this.note = Some(e); cx.notify(); }
+                })).test_support())).into_any_element())
+    }
+
     fn agent_mail(&self, thread: &Thread, cx: &Context<Self>) -> Option<AnyElement> {
         let count = thread.agent_messages.len();
         if count == 0 { return None; }
@@ -1096,6 +1146,7 @@ impl AssistantPanel {
             Some(wispy_core::assistant::WalkthroughRole::Planner) => "Planner",
             Some(wispy_core::assistant::WalkthroughRole::Block { plan, index }) => &plan.blocks[*index].title,
             _ if peer.starts_with("revision:") => "New commits",
+            _ if peer.starts_with("github:") => "GitHub review",
             _ => "Assistant",
         };
         let expanded = self.expanded_mail.is_some();
@@ -1134,6 +1185,8 @@ impl AssistantPanel {
                     _ if draft.is_none() => ("Closed", p.fg_muted),
                     CommentAction::Suggest if draft.is_some_and(|d| d.draft.is_pending()) => ("Accepted", p.add_fg),
                     CommentAction::Suggest => ("Suggested", p.accent),
+                    CommentAction::Propose if draft.and_then(|d| d.draft.change.as_ref()).is_some_and(|change| Some(&change.id) == c.target.as_ref()) => ("Proposed", p.accent),
+                    CommentAction::Propose => ("Closed", p.fg_muted),
                     CommentAction::Add => ("Draft added", p.add_fg),
                     CommentAction::Edit => ("Updated", p.add_fg),
                 };
@@ -1336,6 +1389,7 @@ impl Render for AssistantPanel {
             cx.on_next_frame(window, |this, window, cx| this.follow_step(window, cx));
         }
         let opts = self.render_options(cx);
+        if let Some(history) = self.walk_history(&opts, cx) { return history; }
         let active = self.active.as_ref().and_then(|id| self.threads.iter().find(|t| t.id == *id)).cloned();
         let messages: Vec<AnyElement> = active
             .as_ref()
@@ -1367,6 +1421,25 @@ impl Render for AssistantPanel {
                             .child(body)
                             .when(!m.comments.is_empty(), |d| d.child(self.comment_cards(&format!("{}-{i}", t.id), &m.comments, cx)))
                             .when(sign_in, |d| d.child(self.render_sign_in(t.provider, cx)))
+                            .when(self.walk.is_some() && m.error && !sign_in && i == last && self.pending.is_none(), |d| {
+                                d.child(button(if m.text == "Interrupted" { "Resume" } else { "Retry" }, false, cx).id("walkthrough-retry")
+                                    .on_click(cx.listener(|this, _, _, cx| this.ask_again(cx))).test_support())
+                                    .when(t.session.is_some(), |d| d.child(button("Retry in fresh session", false, cx).id("walkthrough-fresh")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let Some(id) = this.active.clone() else { return };
+                                            let task = this.backend.reset_walkthrough_session(id.clone());
+                                            cx.spawn(async move |this, cx| {
+                                                let result = task.await;
+                                                let _ = this.update(cx, |this, cx| {
+                                                    if this.active.as_ref() != Some(&id) { return; }
+                                                    match result {
+                                                        Ok(()) => this.ask_again(cx),
+                                                        Err(error) => { this.note = Some(error); cx.notify(); }
+                                                    }
+                                                });
+                                            }).detach();
+                                        })).test_support()))
+                            })
                             .into_any_element()
                     })
                     .collect()
@@ -1424,6 +1497,9 @@ impl Render for AssistantPanel {
         let delete_id = active.as_ref().filter(|_| !walking).map(|t| t.id.clone());
         let detached = self.detached;
         let tabs = !detached && (walking || self.session.upgrade().is_some_and(|s| s.read(cx).walkthrough.current().is_some()));
+        let progress = self.session.upgrade().and_then(|s| s.read(cx).repo())
+            .and_then(|repo| settings::get::<String>(cx, &format!("walkthrough.progress.{repo}{:?}", self.view_prs)));
+        let walkthrough_label = progress.map_or_else(|| "Walkthrough".to_string(), |p| format!("Walkthrough {p}"));
         let el = div()
             .key_context(if self.in_block() { "Assistant WalkBlock" } else if walking { "Assistant WalkOverview" } else { "Assistant" })
             .track_focus(&self.focus)
@@ -1467,7 +1543,7 @@ impl Render for AssistantPanel {
             .font_family(crate::ui::sans_family(cx))
             .text_size(u(13.))
             .when(tabs, |d| {
-                d.child(div().flex().gap(u(6.)).px(u(8.)).pt(u(6.)).children(["Assistant", "Walkthrough"].into_iter().enumerate().map(|(i, name)| {
+                d.child(div().flex().gap(u(6.)).px(u(8.)).pt(u(6.)).children(["Assistant".to_string(), walkthrough_label.clone()].into_iter().enumerate().map(|(i, name)| {
                     let current = (i == 1) == walking;
                     div().id(if i == 1 { "walkthrough-button" } else { "assistant-tab" }).text_size(u(12.)).px(u(8.)).py(u(4.)).rounded(u(5.)).child(name)
                         .when(current, |d| d.bg(p.selection).font_weight(FontWeight::SEMIBOLD))
@@ -1486,7 +1562,7 @@ impl Render for AssistantPanel {
                     .border_color(p.border)
                     .when(walking, |d| d.child(self.walk_header(cx)))
                     .when(!walking, |d| d.child(div().flex_1().min_w(px(0.)).child(self.dropdown("assistant-threads", thread_label, thread_options, true, cx))))
-                    .when(!tabs && !walking, |d| d.child(button("Walkthrough", false, cx).id("walkthrough-button")
+                    .when(!tabs && !walking, |d| d.child(button(walkthrough_label, false, cx).id("walkthrough-button")
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(AssistantPanelEvent::SwitchPanel))).test_support()))
                     .when(!walking && !fresh, |d| {
                         d.child(icon_button("assistant-new", "plus", "New thread", cx).on_click(cx.listener(|this, _, window, cx| {
@@ -1508,7 +1584,7 @@ impl Render for AssistantPanel {
                     .when_some(delete_id, |d, id| d.child(icon_button("assistant-delete", "trash", "Delete thread", cx).on_click(cx.listener(move |this, _, _, cx| this.delete(id.clone(), cx))).test_support()))
                     .when(!detached, |d| d.child(icon_button(if walking { "walkthrough-close" } else { "assistant-close" }, "close", "Close", cx).on_click(cx.listener(|_, _, _, cx| cx.emit(AssistantPanelEvent::Close))).test_support())),
             )
-            .when(walking, |d| d.child(self.walk_controls(&opts, cx)))
+            .when(walking, |d| d.children(self.reload_advice(cx)).child(self.walk_controls(&opts, cx)))
             .child(
                 div().relative().flex_1().min_h(px(0.)).flex().flex_col().child(
                 div()
@@ -1543,7 +1619,7 @@ impl Render for AssistantPanel {
                     .when(!walking || !fresh || busy, |d| d.child(self.render_composer(busy, cx))),
             );
         self.check_paths(cx);
-        el
+        el.into_any_element()
     }
 }
 
@@ -1906,7 +1982,15 @@ impl AssistantPanel {
                             .border_l_1()
                             .border_color(p.border)
                             .child(heading("Reasoning"))
-                            .children(efforts),
+                            .children(efforts)
+                            .child(heading("Use for new…"))
+                            .children([("walkthrough.planner", "Planners"), ("walkthrough.block", "Blocks")].into_iter().map(|(key, label)| {
+                                let selected = settings::get(cx, key) == Some(self.choice());
+                                row(key.into(), label.into(), selected, true).on_click(cx.listener(move |this, _, _, cx| {
+                                    settings::set(cx, key, (!selected).then(|| this.choice()));
+                                    cx.notify();
+                                })).test_support()
+                            })),
                     ),
             ),
         )

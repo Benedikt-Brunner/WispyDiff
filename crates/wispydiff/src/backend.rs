@@ -243,16 +243,18 @@ impl Backend {
     }
 
     fn build(data_dir: PathBuf, github: Option<(String, String)>) -> Arc<Self> {
+        let prefs = Prefs::load(&data_dir);
+        let slots = prefs.get::<usize>("walkthrough.concurrency").unwrap_or(3).clamp(1, 12);
         Arc::new(Self {
             github,
-            walkthrough_slots: tokio::sync::Semaphore::new(3),
+            walkthrough_slots: tokio::sync::Semaphore::new(slots),
             runtime: Some(
                 tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()
                     .expect("create backend runtime"),
             ),
-            prefs: Prefs::load(&data_dir),
+            prefs,
             lasting: Lasting::default(),
             prefetch: OnceLock::new(),
             refresh_state: Mutex::new((false, None)),
@@ -884,6 +886,14 @@ impl Backend {
         async move { task.await.map_err(|e| e.to_string())? }
     }
 
+    pub fn decide_draft_change(self: &Arc<Self>, draft: String, change: String, apply: bool) -> impl Future<Output = Result<Option<Draft>, String>> + Send + 'static {
+        let backend = self.clone();
+        async move {
+            let service = backend.service()?;
+            backend.blocking(move || service.decide_draft_change(&draft, &change, apply)).await
+        }
+    }
+
     pub fn update_draft(
         self: &Arc<Self>,
         id: String,
@@ -1434,6 +1444,30 @@ impl Backend {
             backend.blocking(wispy_core::assistant::codex_models).await
         });
         async move { task.await.map_err(|e| e.to_string())? }
+    }
+
+    pub fn advance_walkthroughs(self: &Arc<Self>, old: Arc<StackSnapshot>, new: Arc<StackSnapshot>) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let backend = self.clone();
+        async move {
+            let service = backend.service()?;
+            backend.blocking(move || service.advance_walkthroughs(&old, &new)).await
+        }
+    }
+
+    pub fn reset_walkthrough_session(self: &Arc<Self>, id: String) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let backend = self.clone();
+        async move {
+            let service = backend.service()?;
+            backend.blocking(move || service.reset_walkthrough_session(&id)).await
+        }
+    }
+
+    pub fn archive_walkthrough(self: &Arc<Self>, id: String) -> impl Future<Output = Result<Vec<Thread>, String>> + Send + 'static {
+        let backend = self.clone();
+        async move {
+            let service = backend.service()?;
+            backend.blocking(move || service.archive_walkthrough(&id)).await
+        }
     }
 
     pub fn list_assistant_threads(

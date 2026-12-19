@@ -33,6 +33,23 @@ pub enum DraftStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftChange {
+    pub id: String,
+    pub author: String,
+    pub reason: String,
+    /// None means remove this draft.
+    pub body: Option<String>,
+}
+
+/// Distinguish reviewer decisions from an agent revising its own suggestion.
+pub(crate) enum DraftAction {
+    Agent,
+    Update,
+    Delete,
+    DecideChange { apply: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Draft {
     pub id: String,
@@ -60,9 +77,11 @@ pub struct Draft {
     /// Written by the assistant (shown as such until posted).
     #[serde(default)]
     pub assistant: bool,
-    /// Only an untouched, automatically added draft grants its creating thread write access.
+    /// Only an untouched automatic draft or pending suggestion grants its creator write access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<DraftChange>,
     pub status: DraftStatus,
     pub error: Option<String>,
     /// Marker embedded in what was sent, to recognise it if the outcome was unknown.
@@ -72,6 +91,25 @@ pub struct Draft {
 }
 
 impl Draft {
+    /// Recipient and feedback for a proposal closed by this action.
+    pub(crate) fn decision(&self, action: DraftAction) -> Option<(&str, String)> {
+        if self.status == DraftStatus::Suggested {
+            let verb = match action {
+                DraftAction::Update => "accepted",
+                DraftAction::Delete => "dismissed",
+                _ => return None,
+            };
+            return Some((self.auto_owner.as_deref()?, format!("Reviewer {verb} suggestion {}.", self.id)));
+        }
+        let change = self.change.as_ref()?;
+        let verb = match action {
+            DraftAction::DecideChange { apply: true } => "Reviewer applied",
+            DraftAction::DecideChange { apply: false } => "Reviewer dismissed",
+            _ => "Draft changed or removed, invalidating",
+        };
+        Some((&change.author, format!("{verb} proposed change {}.", change.id)))
+    }
+
     pub fn is_pending(&self) -> bool {
         matches!(self.status, DraftStatus::Draft | DraftStatus::Posting | DraftStatus::Failed)
     }

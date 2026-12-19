@@ -54,6 +54,32 @@ its `/usr/bin/wispydiff` and launcher entry take precedence over the auto-update
 WispyDiff keeps its own blobless clones under `~/Library/Application Support/WispyDiff` (macOS)
 or `~/.local/share/WispyDiff` (Linux) and never touches your working copies.
 
+### Guided reviews
+
+Choose **Walkthrough** in Assistant or press `Shift-W`. The planner groups the selected PRs by
+change. The first block starts in the background. Open any block to review it and prepare the
+next one. **All blocks** returns to the overview without stopping a running review. **Pause agents**
+holds new background work. A new commit stays outside your review until you choose **Load latest**.
+
+Both panels write local drafts and can suggest comments. Select a chat action to see the comment
+in the diff. Only accepted suggestions become drafts. The submit sheet never sends pending proposals.
+
+Use the model picker to save the current agent, model and effort for future planners or blocks.
+To share language and review criteria across both CLIs, create `review.toml` beside `cache.sqlite`
+in the data directory. All fields are optional. The Markdown path can be absolute or relative to
+that directory. Its contents go to the selected CLI when a new session starts.
+
+```toml
+conversation_language = "German"
+comment_language = "English"
+instructions = "review.md"
+```
+
+Repositories can supply `review_instructions` as a string in `.wispy.toml` on the review base.
+WispyDiff reads only inline text there. The app's role, approval and access rules still apply.
+To change the global walkthrough turn limit, set `walkthrough.concurrency` in `prefs.json` while
+the app is closed (1–12, default 3). Assistant has its own slot.
+
 ### Other repositories for the assistant
 
 When a question depends on code that isn't in the reviewed repository (say, the framework its
