@@ -1592,7 +1592,8 @@ impl Render for AssistantPanel {
                     })
                     .when_some(delete_id, |d, id| d.child(icon_button("assistant-delete", "trash", "Delete thread", cx).on_click(cx.listener(move |this, _, _, cx| this.delete(id.clone(), cx))).test_support())),
             )
-            .when(walking, |d| d.children(self.reload_advice(cx)).child(self.walk_controls(&opts, cx)))
+            .when(walking, |d| d.children(self.reload_advice(cx)))
+            .when(walking && !self.in_block(), |d| d.child(self.walk_controls(&opts, cx)))
             .child(
                 div().relative().flex_1().min_h(px(0.)).flex().flex_col().child(
                 div()
@@ -1610,7 +1611,8 @@ impl Render for AssistantPanel {
                     .children(active.as_ref().and_then(|t| self.agent_mail(t, cx)))
                     .when(!walking && fresh && self.pending.is_none(), |d| d.child(div().text_color(p.fg_muted).child(empty_hint))),
                 )
-                .child(gpui_kit::base::Scrollbar::vertical(&self.scroll)),
+                .child(gpui_kit::base::Scrollbar::vertical(&self.scroll))
+                .when(self.in_block(), |chat| self.block_split(chat, &opts, cx)),
             )
             .when_some(self.note.clone(), |d, note| d.child(div().px(u(10.)).py(u(4.)).text_size(u(12.)).text_color(p.fg_muted).child(note)))
             .child(

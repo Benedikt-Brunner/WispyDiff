@@ -44,6 +44,7 @@ pub(super) struct Walk {
     filter: Filter,
     block_id: Option<String>,
     reading: reading::Reading,
+    context_share: Option<f32>,
     scroll: gpui_kit::UniformListScrollHandle,
     reviewed: HashSet<String>,
     changed: HashSet<String>,
@@ -141,6 +142,7 @@ impl DiffViewer {
                     filter: Filter::All,
                     block_id: None,
                     reading: Default::default(),
+                    context_share: None,
                     scroll: gpui_kit::UniformListScrollHandle::new(),
                     reviewed: HashSet::new(),
                     changed: HashSet::new(),
@@ -797,7 +799,8 @@ impl AssistantPanel {
         let request = self.planner().and_then(|planner| planner.block_ids.iter().position(|id| {
             walk.background.get(id).is_some_and(|turn| !turn.requests.is_empty())
         }));
-        let section = div().w_full().flex().flex_col().p(u(12.)).gap(u(8.)).border_b_1().border_color(p.border)
+        let section = div().w_full().flex().flex_col().p(u(12.)).gap(u(8.))
+            .when(!self.in_block(), |d| d.border_b_1().border_color(p.border))
             .when(self.planner().is_some_and(|t| walk.background.get(&t.id).is_some_and(|p| !p.requests.is_empty())), |d| {
                 d.child(button("Planner requests repository access ›", false, cx).id("planner-access")
                     .on_click(cx.listener(|this, _, _, cx| this.walk_overview(cx))))
@@ -817,7 +820,7 @@ impl AssistantPanel {
                     d.child(button("New finding since review · Acknowledge", false, cx).id("ack-finding")
                         .on_click(cx.listener(move |_, _, _, cx| { settings::set(cx, &key, seen); cx.notify(); })).test_support())
                 })
-                .child(div().id("block-description").max_h(u(160.)).overflow_y_scroll()
+                .child(div().id("block-description")
                     .when_some(self.block_thread(*index).and_then(assessment_label), |d, text| d.child(div().text_size(u(12.)).text_color(p.accent).child(text)))
                     .child(crate::markdown::markdown("block-scope", &block.description, false, opts)))
                 .children(self.context_notes(opts, cx))

@@ -148,6 +148,44 @@ async fn read_notes_in_any_order_and_resume_at_the_last_location(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+async fn block_context_grows_to_fit_and_the_divider_resizes_and_resets(cx: &mut TestAppContext) {
+    use gpui_kit::{point, px, test::TestWindowExt};
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    ui.focus_diff(cx);
+    ui.keys(cx, "shift-w");
+    click_element(&ui, cx, "walkthrough-block-0").await;
+    let panel = ui.session.read_with(cx, |s, _| s.walkthrough.current().unwrap());
+    ui.wait(cx, "blocks prepared", |cx| panel.read(cx).threads.len() == 3).await;
+    ui.frame(cx);
+    let divider = |cx: &mut TestAppContext| ui.shown(cx, "block-divider").unwrap().bounds().center();
+    let short = divider(cx);
+    let location = panel.read_with(cx, |p, _| p.threads.iter().find_map(|t| t.plan.as_ref()).unwrap().blocks[0].files[0].clone());
+    let note = serde_json::json!({"title":"Capacity", "locations":[location], "context":"The importer relies on the exact quantity reported by the warehouse. ".repeat(7)});
+    cx.update_window(ui.window, |_, window, cx| panel.update(cx, |p, cx| p.focus_question(window, cx))).unwrap();
+    ui.input(cx, &format!(r#"tools:[["set_locations", {{"notes":[{note}]}}]]"#));
+    ui.keys(cx, "enter");
+    ui.wait(cx, "long context", |cx| panel.read(cx).threads.iter().any(|t| t.messages.len() == 4)).await;
+    ui.frames(cx);
+    let auto = divider(cx);
+    assert!(auto.y > short.y);
+    let body = ui.shown(cx, ("reading-note", 0usize)).unwrap().bounds();
+    assert!(body.size.height > px(144.));
+    assert!(ui.shown(cx, ("note-source", 0usize)).unwrap().bounds().bottom() <= body.bottom());
+    assert!(ui.shown(cx, "mark-covered").unwrap().bounds().bottom() < auto.y);
+
+    let target = auto - point(px(0.), px(120.));
+    cx.update_window(ui.window, |_, w, cx| w.drag(auto, target, cx)).unwrap();
+    ui.frame(cx);
+    assert!((divider(cx).y - target.y).abs() <= px(1.));
+    cx.update_window(ui.window, |_, w, cx| w.double_click("block-divider", cx)).unwrap();
+    ui.frame(cx);
+    assert_eq!(divider(cx), auto);
+    ui.close(cx).await;
+}
+
+#[gpui_kit::test]
 async fn block_groups_related_locations_without_moving_the_reader(cx: &mut TestAppContext) {
     use serde_json::json;
     let f = Fixture::new();

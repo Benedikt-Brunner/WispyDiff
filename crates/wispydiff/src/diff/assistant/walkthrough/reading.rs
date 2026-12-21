@@ -1,7 +1,10 @@
 //! Context follows the reader. Only an explicit jump moves the diff.
 use super::*;
 use crate::diff::{layout::{Item, Mode}, selection::Side as Column};
+use gpui_kit::{relative, Div, DragMoveEvent};
 use wispy_core::{assistant::ReadingNote, github::Side};
+
+struct ContextDrag;
 
 #[derive(Default)]
 pub(super) struct Reading {
@@ -9,6 +12,7 @@ pub(super) struct Reading {
     current: Option<(usize, usize)>,
     expanded: bool,
     pin: Pin,
+    scroll: ScrollHandle,
 }
 
 #[derive(Default)]
@@ -121,6 +125,38 @@ impl DiffViewer {
 }
 
 impl AssistantPanel {
+    pub(in crate::diff::assistant) fn block_split(&self, chat: Div, opts: &RenderOptions, cx: &Context<Self>) -> Div {
+        let walk = self.walk.as_ref().unwrap();
+        let scroll = &walk.reading.scroll;
+        let p = palette(cx).clone();
+        const HANDLE: f32 = 8.;
+        const MAX_SHARE: f32 = 0.8;
+        // Measure against the space left between the header and composer, in either window.
+        div().flex_1().min_h(px(0.)).flex().flex_col()
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ContextDrag>, _, cx| {
+                let y = event.event.position.y - event.bounds.top() - crate::ui::upx(HANDLE / 2., cx);
+                let share = (y / event.bounds.size.height).clamp(0.15, MAX_SHARE);
+                this.walk.as_mut().unwrap().context_share = Some(share);
+                cx.notify();
+            }))
+            .child(div().relative().flex().flex_col().flex_none().max_h(relative(MAX_SHARE))
+                .when_some(walk.context_share, |d, share| d.h(relative(share)))
+                .child(div().id("block-context").min_h(px(0.)).flex_auto().overflow_y_scroll().track_scroll(scroll)
+                    .child(self.walk_controls(opts, cx)).test_support())
+                .child(gpui_kit::base::Scrollbar::vertical(scroll)))
+            .child(div().id("block-divider").flex_none().h(u(HANDLE)).flex().items_center().cursor_row_resize()
+                .hover(|d| d.bg(p.accent.opacity(0.3)))
+                .child(div().w_full().h(px(1.)).bg(p.border))
+                .on_drag(ContextDrag, |_, _, _, cx| cx.new(|_| gpui_kit::Empty))
+                .on_click(cx.listener(|this, event: &gpui_kit::ClickEvent, _, cx| {
+                    if event.click_count() >= 2 {
+                        this.walk.as_mut().unwrap().context_share = None;
+                        cx.notify();
+                    }
+                })).test_support())
+            .child(chat)
+    }
+
     fn notes(&self) -> Option<&[ReadingNote]> {
         let id = self.walk.as_ref()?.block_id.as_ref()?;
         self.threads.iter().find(|t| &t.id == id)?.reading_notes.as_deref()
@@ -162,7 +198,7 @@ impl AssistantPanel {
     fn jump_note(&mut self, (i, j): (usize, usize), cx: &mut Context<Self>) {
         let Some(location) = self.notes().and_then(|notes| notes.get(i)?.locations.get(j)) else { return };
         cx.emit(AssistantPanelEvent::WalkLocation(location.clone()));
-        self.walk.as_mut().unwrap().reading = Reading { current: Some((i, j)), expanded: false, pin: Pin::Jumping };
+        self.walk.as_mut().unwrap().reading = Reading { current: Some((i, j)), pin: Pin::Jumping, ..Default::default() };
         self.remember_note(cx);
         cx.notify();
     }
@@ -213,7 +249,7 @@ impl AssistantPanel {
             }));
         } else if let Some((i, at)) = current {
             let note = &notes[i];
-            card = card.child(div().id(("reading-note", i)).max_h(u(144.)).overflow_y_scroll()
+            card = card.child(div().id(("reading-note", i))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(note.title.clone()))
                 .child(crate::markdown::markdown(("note-context", i), &note.context, false, opts))
                 .child(div().flex().flex_wrap().gap(u(6.)).children(note.locations.iter().enumerate().map(|(j, loc)| {
