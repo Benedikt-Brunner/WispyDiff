@@ -986,7 +986,7 @@ pub struct Thread {
     pub anchors: Vec<ThreadAnchor>,
     pub messages: Vec<Message>,
     /// Both directions, in send order. Hydrated from the mailbox, not written back with turns.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip)]
     pub agent_messages: Vec<AgentMessage>,
     /// Last undelivered mailbox sequence, or zero. Read alongside agent_messages.
     #[serde(skip)]

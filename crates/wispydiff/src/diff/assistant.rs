@@ -146,7 +146,12 @@ impl Session {
                 panel.update(cx, |panel, cx| {
                     for thread in &mut panel.threads {
                         if let Some(fresh) = threads.iter().find(|t| t.id == thread.id && t.agent_messages.len() > thread.agent_messages.len()) {
-                            if panel.walk.is_none() && fresh.pending_mail > thread.pending_mail {
+                            // Notes between ordinary chats wait for the next question. Only a
+                            // walkthrough agent can wake the selected Assistant conversation.
+                            let incoming = &fresh.agent_messages[thread.agent_messages.len()..];
+                            if panel.walk.is_none() && fresh.pending_mail > thread.pending_mail && incoming.iter().any(|m| {
+                                m.recipient == thread.id && threads.iter().any(|t| t.id == m.sender && t.walkthrough.is_some())
+                            }) {
                                 panel.new_mail.insert(thread.id.clone());
                             }
                             thread.agent_messages.clone_from(&fresh.agent_messages);
@@ -409,22 +414,25 @@ impl DiffViewer {
         let pr = shown.pr_index as usize;
         let path = shown.path.as_ref().or(shown.draft.path.as_ref());
         let file = path.and_then(|p| super::file_index_for(&self.view.summary.files, p));
-        if !(self.lo..=self.hi).contains(&pr) || file.is_none() && (self.lo != self.hi || self.since) {
+        let thread = shown.draft.thread_id.clone();
+        let key = thread.as_ref().map_or_else(|| format!("draft:{id}"), |thread| format!("thread:{thread}"));
+        // A later PR can remove the line without removing the file from the combined diff.
+        let missing = || file.is_none() || self.items_by_key.get(&key).and_then(|item| item.anchor.as_ref())
+            .is_some_and(|anchor| wispy_core::anchors::locate(&self.view, self.hi as u8, anchor).is_none());
+        if !(self.lo..=self.hi).contains(&pr) || (self.lo != self.hi || self.since) && missing() {
             self.pending_comment = Some((pr, id.to_owned()));
             self.session.update(cx, |s, cx| s.choose_range(pr, pr, None, cx));
             return;
         }
         let Some(file) = file else { return };
-        let thread = shown.draft.thread_id.clone();
         self.remember(cx);
         self.file_view = None;
         if matches!(self.segment(file).mode, super::Mode::Collapsed | super::Mode::Hidden) {
             self.change_layout(cx, |this, _| this.temporary = Some(this.view.summary.files[file].path.clone()));
         }
-        let key = if let Some(thread) = thread {
+        if let Some(thread) = thread {
             self.show_threads(std::slice::from_ref(&thread), cx);
-            format!("thread:{thread}")
-        } else { format!("draft:{id}") };
+        }
         let first = self.reveal_comment_lines(&key, cx);
         let Some(index) = self.built.items.iter().position(|item| {
             matches!(item, super::Item::Insert(i) if self.built.inserts[*i as usize].key == key)
@@ -1199,25 +1207,33 @@ impl AssistantPanel {
         let message = &thread.agent_messages[index];
         let sent = message.sender == thread.id;
         let peer = if sent { &message.recipient } else { &message.sender };
-        let name = match self.threads.iter().find(|t| t.id == *peer).and_then(|t| t.walkthrough.as_ref()) {
+        let conversation = self.threads.iter().find(|t| t.id == *peer);
+        let title: Option<String> = conversation.filter(|t| t.walkthrough.is_none()).and_then(|t| t.messages.first())
+            .map(|m| m.text.lines().next().unwrap_or_default().chars().take(40).collect());
+        let name = match conversation.and_then(|t| t.walkthrough.as_ref()) {
             Some(wispy_core::assistant::WalkthroughRole::Planner) => "Planner",
             Some(wispy_core::assistant::WalkthroughRole::Block { plan, index }) => &plan.blocks[*index].title,
             _ if peer.starts_with("revision:") => "New commits",
             _ if peer.starts_with("loaded:") => "Reload",
             _ if peer.starts_with("github:") => "GitHub review",
-            _ => "Assistant",
+            _ => title.as_deref().unwrap_or("Assistant"),
         };
         let expanded = self.expanded_mail.is_some();
         let direction = if sent { "To" } else { "From" };
         Some(div().flex().flex_col().gap(u(4.)).text_size(u(12.))
-            .child(div().id("agent-mail").text_color(p.accent).cursor_pointer()
+            .child(div().id("agent-mail").text_color(p.accent).cursor_pointer().text_ellipsis()
                 .child(format!("{}  {direction} {name} · {} of {count}", if expanded { "▾" } else { "▸" }, index + 1))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.expanded_mail = (!expanded).then_some(index);
                     cx.notify();
-                })))
+                })).test_support())
             .when(expanded, |d| d.child(message.text.clone())
                 .when_some(message.original_text.clone(), |d, text| d.child(div().text_color(p.fg_muted).child(format!("Your request: {text}"))))
+                .when_some(conversation.filter(|_| self.walk.is_none() && self.pending.is_none()), |d, peer| {
+                    let id = peer.id.clone();
+                    d.child(link_button("Open conversation", cx).id("agent-mail-peer")
+                        .on_click(cx.listener(move |this, _, window, cx| this.pick("assistant-threads", id.clone(), window, cx))).test_support())
+                })
                 .child(div().flex().gap(u(6.)).children([("Previous", index.checked_sub(1)), ("Next", (index + 1 < count).then_some(index + 1))].into_iter().filter_map(|(label, target)| {
                     let target = target?;
                     Some(button(label, false, cx).id(label).on_click(cx.listener(move |this, _, _, cx| {
@@ -1424,6 +1440,10 @@ fn comments_note(comments: &[CommentOutcome]) -> String {
     let suggested = count(CommentAction::Suggest);
     if suggested > 0 {
         parts.push(format!("Suggested {suggested} comment{}", if suggested == 1 { "" } else { "s" }));
+    }
+    let proposed = count(CommentAction::Propose);
+    if proposed > 0 {
+        parts.push(format!("Proposed {proposed} change{}", if proposed == 1 { "" } else { "s" }));
     }
     for (action, label) in [(CommentAction::Resolve, "to resolve on submit"), (CommentAction::SuggestResolve, "suggested for resolution")] {
         let n = count(action);

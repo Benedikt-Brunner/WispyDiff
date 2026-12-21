@@ -222,11 +222,14 @@ impl Session {
     pub fn load_inbox(&mut self, cx: &mut Context<Self>) {
         let task = self.backend.get_inbox();
         cx.spawn(async move |this, cx| {
-            if let Ok(entries) = task.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.inbox = entries;
-                    cx.notify();
-                });
+            match task.await {
+                Ok(entries) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.inbox = entries;
+                        cx.notify();
+                    });
+                }
+                Err(err) => eprintln!("cached inbox: {err}"),
             }
         })
         .detach();

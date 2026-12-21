@@ -510,3 +510,58 @@ async fn pr_search_scopes_to_known_repos_and_keeps_the_order() {
     assert_eq!(found, vec![("acme/shop".into(), 9), ("acme/shop".into(), 4)]);
     assert_eq!(prs[0].title, "Pickable units 9");
 }
+
+/// The installed app and a newer build share the data dir: a draft saved with a status this build
+/// doesn't know must not empty the inbox.
+#[test]
+fn a_draft_this_build_cannot_read_leaves_the_inbox_listed() {
+    use wispy_core::drafts::{new_id, Draft, DraftKind, DraftStatus};
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("cache.sqlite");
+    let service = PrService::new(
+        GitHubClient::new("http://127.0.0.1:9", "t").unwrap(),
+        RepoStore::new(data.path().join("repos"), None),
+        Cache::open(&path).unwrap(),
+        Highlighter::new(),
+    );
+    let draft = Draft {
+        id: new_id(),
+        repo: "acme/shop".into(),
+        pr: 1,
+        kind: DraftKind::Line,
+        path: Some("a.txt".into()),
+        side: None,
+        line: Some(1),
+        start_line: None,
+        commit: "sha1".into(),
+        base: "base".into(),
+        body: "readable".into(),
+        thread_id: None,
+        reply_to: None,
+        as_file: false,
+        assistant: false,
+        auto_owner: None,
+        change: None,
+        status: DraftStatus::Draft,
+        error: None,
+        token: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    Cache::open(&path).unwrap().put_draft(&draft).unwrap();
+    let mut newer = serde_json::to_value(&draft).unwrap();
+    newer["id"] = "from-a-newer-build".into();
+    newer["status"] = "unknown-future-status".into();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO drafts (id, repo, pr, data) VALUES ('from-a-newer-build', 'acme/shop', 1, ?1)",
+            [newer.to_string()],
+        )
+        .unwrap();
+
+    let groups = group(vec![inbox_pr("acme/shop", 1, "main", "feature", "2026-12-21T00:00:00Z")]);
+    let entries = service.inbox_entries(groups).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].drafts, 1, "the readable draft still counts");
+}

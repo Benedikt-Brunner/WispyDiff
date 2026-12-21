@@ -1357,7 +1357,6 @@ impl PrService {
                     return Err(Error::Assistant("archived walkthrough is read-only".into()));
                 }
                 let mut interrupted = thread.clone();
-                interrupted.agent_messages.clear();
                 interrupted.unsent_context = context.clone();
                 interrupted.messages.push(Message { role: "assistant".into(), text: "Interrupted".into(), at: now(), error: true, sign_in: false, comments: Vec::new(), lines: Vec::new() });
                 self.cache.put_assistant_thread(&interrupted)?;
@@ -1412,7 +1411,6 @@ impl PrService {
         let version = self.current_walkthrough(&thread);
         thread = self.active_agents.lock().unwrap_or_else(|p| p.into_inner()).remove(&thread.id).expect("registered turn");
         let _version = version?;
-        thread.agent_messages.clear();
         thread.draft_refs = refs;
         // A session is only kept once a turn succeeded; until then asking again starts afresh.
         if thread.session.is_none() {

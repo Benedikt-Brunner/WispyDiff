@@ -54,6 +54,18 @@ its `/usr/bin/wispydiff` and launcher entry take precedence over the auto-update
 WispyDiff keeps its own blobless clones under `~/Library/Application Support/WispyDiff` (macOS)
 or `~/.local/share/WispyDiff` (Linux) and never touches your working copies.
 
+### Reviewing with the assistant
+
+Press `a` to ask about the diff. The assistant drafts verified findings and proposes less certain
+comments. Click a chat action to see the full comment and the lines it refers to. Choose **Add draft**,
+edit the suggestion, or dismiss it. Only accepted suggestions become drafts. The assistant can
+revise its own untouched drafts. Changes to your drafts need your approval.
+
+The assistant can queue a GitHub conversation for resolution when the code fully addresses it.
+If a fix looks likely but needs confirmation, the assistant suggests resolving it and explains why.
+Nothing reaches GitHub until you submit. Notes between regular assistant conversations wait for
+the next question. A walkthrough agent can wake the selected conversation in the same range.
+
 ### Guided reviews
 
 Choose **Walkthrough** in Assistant or press `Shift-W`. The planner groups the selected PRs by
@@ -72,8 +84,7 @@ After loading, the planner checks for indirect effects and assigns related new f
 blocks. Other additions stay in **New files**. Affected agents reassess findings and drafts.
 Feedback-only fixes and mechanical changes keep your review mark. Significant changes reopen the block.
 
-Both panels write local drafts and can suggest comments. Select a chat action to see the comment
-in the diff. Only accepted suggestions become drafts. The submit sheet never sends pending proposals.
+Both panels share the same drafts, suggestions and resolution tools.
 
 Use the model picker to save the current agent, model and effort for future planners or blocks.
 To share language and review criteria across both CLIs, create `review.toml` beside `cache.sqlite`

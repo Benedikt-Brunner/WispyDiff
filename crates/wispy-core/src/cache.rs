@@ -245,8 +245,9 @@ impl Cache {
         let mut stmt = conn.prepare("SELECT data FROM drafts WHERE repo = ?1 AND pr = ?2 AND id != ?3")?;
         let rows = stmt.query_map(params![draft.repo, draft.pr as i64, draft.id], |row| row.get::<_, String>(0))?;
         for row in rows {
-            let existing: Draft = serde_json::from_str(&row?).map_err(Error::codec)?;
-            if existing.status != crate::drafts::DraftStatus::Posted && existing.same_comment(draft) {
+            // As in drafts(), leave entries from newer builds alone.
+            let Ok(existing) = serde_json::from_str::<Draft>(&row?) else { continue };
+            if existing.status != DraftStatus::Posted && existing.same_comment(draft) {
                 return Ok(Some(existing));
             }
         }
@@ -326,15 +327,21 @@ impl Cache {
         data.map(|d| serde_json::from_str(&d).map_err(Error::codec)).transpose()
     }
 
-    /// Drafts of the given PRs of `repo`, oldest first.
+    /// Drafts of the given PRs of `repo`, oldest first. A draft this build can't read (one a
+    /// newer build saved in the same data dir, with a status it doesn't know) is left out and
+    /// kept in the cache, so it can't take the inbox or the PR's other drafts down with it.
     pub fn drafts(&self, repo: &str, prs: &[u64]) -> Result<Vec<Draft>> {
         let conn = self.reader()?;
-        let mut statement = conn.prepare("SELECT data FROM drafts WHERE repo = ?1 AND pr = ?2")?;
+        let mut statement = conn.prepare("SELECT id, data FROM drafts WHERE repo = ?1 AND pr = ?2")?;
         let mut drafts = Vec::new();
         for pr in prs {
-            let rows = statement.query_map(params![repo, *pr as i64], |row| row.get::<_, String>(0))?;
-            for data in rows {
-                drafts.push(serde_json::from_str::<Draft>(&data?).map_err(Error::codec)?);
+            let rows = statement.query_map(params![repo, *pr as i64], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, data) = row?;
+                match serde_json::from_str::<Draft>(&data) {
+                    Ok(draft) => drafts.push(draft),
+                    Err(err) => eprintln!("skipping draft {id} of {repo}#{pr}: {err}"),
+                }
             }
         }
         drafts.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
@@ -594,7 +601,12 @@ impl Cache {
     }
 
     pub fn delete_assistant_thread(&self, id: &str) -> Result<()> {
-        self.conn().execute("DELETE FROM assistant_threads WHERE id = ?1", [id])?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM assistant_threads WHERE id = ?1", [id])?;
+        tx.execute("DELETE FROM agent_messages WHERE sender = ?1 OR recipient = ?1", [id])?;
+        tx.execute("DELETE FROM proposal_decisions WHERE recipient = ?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 

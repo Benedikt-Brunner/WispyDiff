@@ -4,6 +4,7 @@ use std::fs;
 use gpui_kit::{point, px, AppContext, Entity, TestAppContext};
 use ui_c_support::*;
 use wispy_core::assistant::{CommentAction, Thread};
+use wispy_core::drafts::DraftStatus;
 use wispydiff::diff::assistant::{self, AssistantPanel};
 
 fn panel(ui: &Ui, cx: &impl AppContext) -> Entity<AssistantPanel> {
@@ -261,19 +262,7 @@ async fn expired_signin_opens_browser_and_retries_with_full_context(cx: &mut Tes
     ui.close(cx).await;
 }
 
-// e2e: asks Codex about the whole range, and shows failures in the thread
-#[gpui_kit::test]
-async fn codex_whole_range_hidden_files_and_failure_thread(cx: &mut TestAppContext) {
-    let f = Fixture::new();
-    f.backend.prefs().set_str("assistant.provider", "codex");
-    let ui = Ui::mount(cx, &f);
-    ui.open(cx, 2).await;
-    let files = ui.paths(cx);
-    let ext = files
-        .iter()
-        .map(|f| wispydiff::diff::extension_of(f))
-        .find(|e| e != ".php")
-        .unwrap();
+fn hide_extension(ui: &Ui, cx: &mut TestAppContext, ext: &str) {
     // Use the real filter keyboard: move through its sorted extension rows, toggle selected one.
     ui.keys(cx, "f");
     let exts = ui.diff(cx).read_with(cx, |d, _| {
@@ -288,10 +277,26 @@ async fn codex_whole_range_hidden_files_and_failure_thread(cx: &mut TestAppConte
         e.dedup();
         e
     });
-    for _ in 0..exts.iter().position(|e| e == &ext).unwrap() {
+    for _ in 0..exts.iter().position(|e| e == ext).unwrap() {
         ui.keys(cx, "down");
     }
     ui.keys(cx, "space escape");
+}
+
+// e2e: asks Codex about the whole range, and shows failures in the thread
+#[gpui_kit::test]
+async fn codex_whole_range_hidden_files_and_failure_thread(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    f.backend.prefs().set_str("assistant.provider", "codex");
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    let files = ui.paths(cx);
+    let ext = files
+        .iter()
+        .map(|f| wispydiff::diff::extension_of(f))
+        .find(|e| e != ".php")
+        .unwrap();
+    hide_extension(&ui, cx, &ext);
     let hidden: Vec<_> = files
         .iter()
         .filter(|p| p.ends_with(&ext))
@@ -480,6 +485,10 @@ async fn suggested_comment_opens_its_diff_card_and_only_acceptance_creates_a_dra
     let f = Fixture::new();
     let ui = Ui::mount(cx, &f);
     ui.open(cx, 2).await;
+    hide_extension(&ui, cx, ".php");
+    let hidden_count = |cx: &TestAppContext| ui.diff(cx).read_with(cx, |d, _| d.filtered().into_iter().filter(|v| *v).count());
+    let hidden = hidden_count(cx);
+    assert!(hidden > 1);
     open(&ui, cx).await;
     let thread = ask(&ui, cx, r#"tools:[["suggest_draft_comment",{"path":"src/Module0/Service0.php","start_line":24,"body":"Check this case."}]]"#).await;
     let comment = &thread.messages.last().unwrap().comments[0];
@@ -488,6 +497,7 @@ async fn suggested_comment_opens_its_diff_card_and_only_acceptance_creates_a_dra
     ui.wait(cx, "suggestion in diff", |cx| ui.session.read(cx).drafts.iter().any(|d| d.draft.id == *id && !d.draft.is_pending())).await;
     click_element(&ui, cx, &format!("comment-ref-{}-1-0", thread.id));
     ui.frame(cx);
+    assert_eq!(hidden_count(cx), hidden - 1);
     click_element(&ui, cx, &format!("accept-{id}"));
     ui.wait(cx, "accepted once", |cx| {
         let drafts = &ui.session.read(cx).drafts;
@@ -543,6 +553,75 @@ async fn resolution_suggestion_opens_the_thread_and_folds_only_after_acceptance(
     ui.wait(cx, "direct resolution folds immediately", |cx| {
         diff.read(cx).marks.values().any(|m| m.settled && m.threads.iter().any(|t| t.id == id))
     }).await;
+    ui.close(cx).await;
+}
+
+#[gpui_kit::test]
+async fn submit_keeps_suggestion_and_links_back_to_its_pr(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    open(&ui, cx).await;
+    let thread = ask(&ui, cx, r#"tools:[["suggest_draft_comment",{"path":"src/Module0/Service0.php","start_line":24,"body":"Check this case."}]]"#).await;
+    let id = thread.messages.last().unwrap().comments[0].draft.as_ref().unwrap();
+    ui.wait(cx, "suggestion", |cx| {
+        ui.session.read(cx).drafts.iter().any(|d| d.draft.id == *id && d.draft.status == DraftStatus::Suggested)
+    }).await;
+    let (stack, pr) = ui.session.read_with(cx, |s, _| (s.stack.as_ref().unwrap().stack_id.clone(), s.drafts[0].pr_index as usize));
+
+    ui.focus_diff(cx);
+    ui.keys(cx, "escape r");
+    ui.wait(cx, "summary focused", |cx| {
+        ui.app.read(cx).sheet.as_ref().is_some_and(|s| s.read(cx).focused() == Some(2))
+    }).await;
+    ui.input(cx, "Review summary only");
+    ui.keys(cx, &secondary("enter"));
+    ui.wait(cx, "summary submitted", |cx| ui.app.read(cx).sheet.is_none()).await;
+    let drafts = f.backend.list_drafts(stack).await.unwrap();
+    assert!(drafts.iter().any(|d| d.draft.id == *id && d.draft.status == DraftStatus::Suggested));
+
+    let diff = ui.diff(cx);
+    ui.focus_diff(cx);
+    ui.keys(cx, "[");
+    ui.wait(cx, "another PR", |cx| diff.read(cx).hi < pr).await;
+    ui.keys(cx, "r");
+    ui.wait(cx, "sheet ready", |cx| {
+        ui.app.read(cx).sheet.as_ref().is_some_and(|s| !s.read(cx).listed().is_empty())
+    }).await;
+    click_element(&ui, cx, &format!("sheet-suggestion-{id}"));
+    ui.wait(cx, "jump to the proposal", |cx| {
+        ui.app.read(cx).sheet.is_none() && diff.read(cx).lo == pr && diff.read(cx).flash.is_some()
+    }).await;
+    click_element(&ui, cx, &format!("dismiss-{id}"));
+    ui.wait(cx, "dismissed without creating a draft", |cx| ui.session.read(cx).drafts.is_empty()).await;
+    ui.close(cx).await;
+}
+
+#[gpui_kit::test]
+async fn opening_a_message_peer_waits_for_the_reviewers_next_question(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    open(&ui, cx).await;
+    let recipient = ask(&ui, cx, "Check the caller").await;
+    click_element(&ui, cx, "assistant-new");
+    let calls = serde_json::json!([["send_message", {"agent_id":recipient.id, "intent":"information", "text":"Check the capacity limit."}]]);
+    let sender = ask(&ui, cx, &format!("tools:{calls}")).await;
+    ui.wait(cx, "message visible in both conversations", |cx| {
+        let threads = &panel(&ui, cx).read(cx).threads;
+        threads.len() == 2 && threads.iter().all(|t| t.agent_messages.len() == 1)
+    }).await;
+    click_element(&ui, cx, "agent-mail");
+    click_element(&ui, cx, "agent-mail-peer");
+    let peer = active(&ui, cx).unwrap();
+    assert_eq!(peer.id, recipient.id);
+    assert_eq!(peer.agent_messages[0].sender, sender.id);
+    assert_eq!(peer.messages, recipient.messages);
+    assert!(peer.pending_mail > 0);
+    let reply = ask(&ui, cx, "Anything else?").await;
+    assert_eq!(reply.pending_mail, 0);
+    assert!(latest_call(&f)["prompt"].as_str().unwrap().contains("Check the capacity limit."));
+    assert_eq!(f.log().iter().filter(|e| e.get("prompt").is_some()).count(), 3);
     ui.close(cx).await;
 }
 
