@@ -416,6 +416,8 @@ pub struct DiffViewer {
     /// A jump to run once the layout it waited for is drawn.
     pending_jump_now: Option<(usize, Side, u32, u32)>,
     pending_comment: Option<(usize, String)>,
+    /// The card's height is only known after the list lays out the jump.
+    fit_comment: Option<usize>,
     flash_comment: Option<String>,
 
     // ---- comments ----
@@ -536,6 +538,7 @@ impl DiffViewer {
             pending_jump: None,
             pending_jump_now: None,
             pending_comment: None,
+            fit_comment: None,
             flash_comment: None,
             composer: None,
             composer_rows: None,
@@ -762,6 +765,15 @@ impl DiffViewer {
         }
         let open = self.open_folds.get(&file);
         (0..self.view.summary.files[file].folds.len()).filter(|i| !open.is_some_and(|o| o.contains(i))).collect()
+    }
+
+    fn folds_in_range(&self, file: usize, first: &Location, last: Option<&Location>, cx: &App) -> Vec<usize> {
+        let Some(from) = first.unified else { return Vec::new() };
+        let to = last.and_then(|l| l.unified).unwrap_or(from);
+        self.shut_folds(file, cx).into_iter().filter(|&i| {
+            let fold = &self.view.summary.files[file].folds[i];
+            from < fold.offset + fold.len && to >= fold.offset
+        }).collect()
     }
 
     /// Shows the rows of mechanical fold `fold` of `file`.
@@ -2199,14 +2211,7 @@ impl DiffViewer {
         let shown = unified(&location, line);
         let tail = last.as_ref().and_then(|l| unified(l, end));
         let to_split = (location.split.is_some() && shown.is_none()) || (last.as_ref().is_some_and(|l| l.split.is_some()) && tail.is_none());
-        let mut folds = self.shut_folds(file, cx);
-        folds.retain(|&i| {
-            let fold = &self.view.summary.files[file].folds[i];
-            location.unified.is_some_and(|from| {
-                let to = last.as_ref().and_then(|l| l.unified).unwrap_or(from);
-                from < fold.offset + fold.len && to >= fold.offset
-            })
-        });
+        let folds = self.folds_in_range(file, &location, last.as_ref(), cx);
         if segment.mode == Mode::Collapsed || (segment.mode == Mode::Unified && (to_split || !folds.is_empty())) {
             self.pending_jump = Some((file, side, line, end));
             self.change_layout(cx, |this, _| {
@@ -2835,6 +2840,9 @@ impl Render for DiffViewer {
         }
         // Read before the list lays out: rows drawn inside it can't ask the list.
         self.frame_current = self.current();
+        if let Some(index) = self.fit_comment.take() {
+            cx.defer_in(window, move |this, _, cx| this.fit_comment_card(index, cx));
+        }
         self.follow_reading(cx);
         if let Some(name) = self.pending_mark.take() {
             crate::perf_marks::mark(&format!("{name}:rendered"));

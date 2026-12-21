@@ -425,20 +425,79 @@ impl DiffViewer {
             self.show_threads(std::slice::from_ref(&thread), cx);
             format!("thread:{thread}")
         } else { format!("draft:{id}") };
+        let first = self.reveal_comment_lines(&key, cx);
         let Some(index) = self.built.items.iter().position(|item| {
             matches!(item, super::Item::Insert(i) if self.built.inserts[*i as usize].key == key)
         }) else { return };
         let row = self.built.row_of_item(index);
         let segment = self.built.segment_at(row).unwrap();
-        let offset = row - segment.start;
-        let range = super::RowRange { file: segment.file, mode: segment.mode, from: offset, to: offset };
-        self.glide = None;
-        self.pinned = None;
-        let target = gpui_kit::ListOffset { item_ix: index, offset_in_item: -super::u_px(80., cx) };
-        self.list.scroll_to(target);
-        self.record_anchor_from(self.list.logical_scroll_top());
+        let to = row - segment.start;
+        let from = first.unwrap_or(to).min(to);
+        let range = super::RowRange { file: segment.file, mode: segment.mode, from, to };
+        // A negative offset on the insert leaves empty space: GPUI starts drawing at that item.
+        let screen = (self.list.viewport_bounds().size.height / super::u_px(20., cx)).ceil() as u32;
+        self.scroll_to_row(segment.start + from.max(to.saturating_sub(screen)), if from == 0 { 0 } else { 2 }, None, cx);
         self.set_flash(range, cx);
         self.flash_comment = Some(key);
+        self.fit_comment = Some(index);
+    }
+
+    /// Map the start independently: deletions and folds can change the number of displayed rows.
+    fn reveal_comment_lines(&mut self, key: &str, cx: &mut Context<Self>) -> Option<u32> {
+        use super::{BaseMode, CommentKind, Mode};
+        use wispy_core::anchors::locate;
+
+        let item = self.items_by_key.get(key)?;
+        let end = item.anchor.clone()?;
+        let start = match &item.kind {
+            CommentKind::Draft(shown) => shown.start_line,
+            CommentKind::Thread { thread, .. } => thread.start_line,
+            CommentKind::Composer => None,
+        };
+        let last = locate(&self.view, self.hi as u8, &end)?;
+        let file = last.file as usize;
+        let mut first = end.clone();
+        first.line = start.unwrap_or(end.line);
+        let location = start.and_then(|_| locate(&self.view, self.hi as u8, &first)).unwrap_or_else(|| last.clone());
+        if self.segment(file).mode == Mode::Unified {
+            let from = self.unified_offset(&self.built, file, &location, Some(&first), None);
+            let to = self.unified_offset(&self.built, file, &last, Some(&end), None);
+            let split = match (from, to) {
+                (Some(a), Some(b)) => self.built.unified[&file].has_gap_between(a, b),
+                _ => location.split.is_some() && last.split.is_some(),
+            };
+            let folds = self.folds_in_range(file, &location, Some(&last), cx);
+            if split || !folds.is_empty() {
+                self.change_layout(cx, |this, _| {
+                    if split {
+                        this.overrides.insert(this.view.summary.files[file].path.clone(), BaseMode::Split);
+                    } else {
+                        this.open_folds.entry(file).or_default().extend(folds);
+                    }
+                });
+            }
+        }
+        match self.segment(file).mode {
+            Mode::Split => location.split,
+            Mode::Unified => self.unified_offset(&self.built, file, &location, Some(&first), None),
+            _ => None,
+        }
+    }
+
+    pub(super) fn fit_comment_card(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(super::Item::Insert(i)) = self.built.items.get(index) else { return };
+        if self.flash_comment.as_ref() != Some(&self.built.inserts[*i as usize].key) { return; }
+        let viewport = self.list.viewport_bounds();
+        let header = super::u_px(super::rows::HEADER, cx);
+        let space = match self.list.bounds_for_item(index) {
+            Some(card) if card.bottom() <= viewport.bottom() => return,
+            Some(card) => (viewport.size.height - card.size.height).max(header),
+            // A very tall intervening insert can put the target beyond the measured rows.
+            None => header,
+        };
+        let top = self.scroll_to_item_delta(index, -space);
+        self.record_anchor_from(top);
+        cx.notify();
     }
 
     /// A file reference in an answer: the file's header for a whole file in the diff, else a jump.

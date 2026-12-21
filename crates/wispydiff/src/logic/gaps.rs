@@ -184,6 +184,9 @@ impl UnifiedMap {
             .iter()
             .find_map(|p| matches!(p.kind, Kind::Gap { gap,.. } if gap == index).then_some(p.at))
     }
+    pub fn has_gap_between(&self, from: u32, to: u32) -> bool {
+        self.pieces.iter().any(|p| from < p.at && p.at < to && matches!(p.kind, Kind::Gap { .. }))
+    }
     /// Where shown head line `line` of a gap is drawn, if it is.
     pub fn from_new_line(&self, line: u32) -> Option<u32> {
         self.pieces.iter().find_map(|p| match p.kind {

@@ -437,6 +437,45 @@ async fn assistant_mcp_comments_stream_then_edit_and_delete_drafts(cx: &mut Test
 }
 
 #[gpui_kit::test]
+async fn draft_card_shows_the_commented_lines_above_the_draft(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    open(&ui, cx).await;
+    let diff = ui.diff(cx);
+    let path = "src/Module6/Service78.php";
+    let file = ui.paths(cx).iter().position(|p| p == path).unwrap();
+    let calls = serde_json::json!([
+        ["add_draft_comment", {"path":path, "start_line":48, "end_line":52, "body":"Check the whole range."}],
+        ["add_draft_comment", {"path":path, "start_line":1, "end_line":94, "body":"Long range."}]
+    ]);
+    let thread = ask(&ui, cx, &format!("tools:{calls}")).await;
+    let comments = &thread.messages.last().unwrap().comments;
+    assert!(comments.iter().all(|c| c.error.is_none()), "{comments:?}");
+    ui.wait(cx, "range drafts", |cx| ui.session.read(cx).drafts.len() == 2).await;
+    // The short range spans a deletion. The long one starts outside the hunks and can't fit.
+    for (index, lines) in [(0, 48..=52), (1, 85..=94)] {
+        click_element(&ui, cx, &format!("comment-ref-{}-1-{index}", thread.id));
+        if index == 1 {
+            ui.wait(cx, "full file", |cx| diff.read(cx).reading_split(file).is_some()).await;
+        }
+        ui.frames(cx);
+        diff.read_with(cx, |d, _| {
+            let viewport = d.list.viewport_bounds();
+            let (item, _) = d.built.items.iter().enumerate().filter(|(_, item)| matches!(item, wispydiff::diff::layout::Item::Insert(n)
+                if d.built.inserts[*n as usize].key.starts_with("draft:"))).nth(index).unwrap();
+            let card = d.list.bounds_for_item(item).expect("draft visible");
+            assert!(card.bottom() <= viewport.bottom(), "{card:?}, {viewport:?}");
+            for line in lines {
+                let top = d.reading_line_top(file, line).unwrap_or_else(|| panic!("line {line} not rendered above {card:?}"));
+                assert!(top >= viewport.top() + px(26.) && top < card.top(), "line {line} at {top:?}, viewport {viewport:?}, draft {card:?}");
+            }
+        });
+    }
+    ui.close(cx).await;
+}
+
+#[gpui_kit::test]
 async fn suggested_comment_opens_its_diff_card_and_only_acceptance_creates_a_draft(cx: &mut TestAppContext) {
     let f = Fixture::new();
     let ui = Ui::mount(cx, &f);
