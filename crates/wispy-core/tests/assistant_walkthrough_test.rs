@@ -21,9 +21,10 @@ fn planner_covers_the_full_range_and_blocks_review_the_saved_plan() {
         std::env::set_var("WISPY_FAKE_LOG", log.path());
     }
     let origin = OriginRepo::init();
-    origin.write("old.php", "old\n").write(".wispy.toml", "review_instructions = 'Check the upgrade path'\n").commit("base");
+    let source = "<?php\nclass Example {\n    function check() {\n        $n = 1;\n        return $n;\n    }\n    function clear() {}\n}\n";
+    origin.write("old.php", "old\n").write("new.php", source).write(".wispy.toml", "review_instructions = 'Check the upgrade path'\n").commit("base");
     origin.checkout_new("s/1");
-    origin.remove("old.php").write("new.php", "new\n").commit("replace");
+    origin.remove("old.php").write("new.php", &source.replace("$n = 1;", "$n = 2;\n        $n++;").replace("clear() {}", "clear() { reset(); }")).commit("replace");
     origin.publish_pr(1, "s/1");
     origin.checkout_new("s/2");
     origin.write("README.md", "docs\n").commit("document");
@@ -40,9 +41,10 @@ fn planner_covers_the_full_range_and_blocks_review_the_saved_plan() {
     );
     let snapshot = service.fetch(Stack { prs: vec![pull_request(1, "main", "s/1", &url), pull_request(2, "s/1", "s/2", &url)], focus: 0, forks: Vec::new() }).unwrap();
     let new = |provider| Some(NewThread { provider, model: None, effort: None, hidden: vec!["old.php".into()] });
-    let replacement = json!({"title":"Replacement", "description":"Read the new code.", "files":["new.php"]});
+    let lines = |side: &str, start: u32, end: u32| json!({"path":"new.php", "side":side, "start_line":start, "end_line":end});
+    let replacement = json!({"title":"Replacement", "description":"Read the new code.", "files":[lines("RIGHT", 3, 7)]});
     let removal = |side: &str, start: u32, end: u32| json!({"title":"Removal", "description":"Compare what disappeared.", "files":[
-        {"path":"old.php", "side":side, "start_line":start, "end_line":end}, "new.php"
+        {"path":"old.php", "side":side, "start_line":start, "end_line":end}, lines("RIGHT", 8, 8)
     ]});
     let publish = |blocks: Value, excluded: Value| json!(["set_plan", {"goal":"Replace old code", "blocks":blocks, "excluded":excluded, "exclusion_reasons":{"README.md":"Generated reference"}}]);
     let invalid = [removal("RIGHT", 1, 1), removal("LEFT", 0, 1), removal("LEFT", 2, 1), removal("LEFT", 1, 2)];
@@ -62,12 +64,20 @@ fn planner_covers_the_full_range_and_blocks_review_the_saved_plan() {
     for block in invalid {
         steps.as_array_mut().unwrap().push(publish(json!([replacement, block]), json!(["README.md"])));
     }
+    // Distinct lines of check() belong together, including the old implementation.
+    for first in [lines("RIGHT", 4, 4), lines("LEFT", 4, 4), json!("new.php")] {
+        let mut split = valid.clone();
+        split[1]["blocks"][0]["files"][0] = first;
+        split[1]["blocks"][1]["files"][1] = lines("RIGHT", 6, 6);
+        steps.as_array_mut().unwrap().push(split);
+    }
     steps.as_array_mut().unwrap().push(valid.clone());
     let question = format!("tools:{steps}");
     let planner = service.ask_walkthrough(&snapshot, (0, 1), None, new(Provider::Claude), &[], &question, WalkthroughRole::Planner, |_| {}).unwrap();
     assert_eq!(planner.messages[0].text, question);
     let answer = &planner.messages[1].text;
-    assert_eq!(answer.matches("set_plan: error:").count(), 11, "{answer}");
+    assert_eq!(answer.matches("keep `new.php").count(), 3, "{answer}");
+    assert_eq!(answer.matches("set_plan: error:").count(), 14, "{answer}");
     assert_eq!(answer.matches("invalid range").count(), 4, "{answer}");
     assert!(answer.contains("assign or exclude: old.php"));
     assert_eq!(planner.plan.as_ref(), Some(&plan));

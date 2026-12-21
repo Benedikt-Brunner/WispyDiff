@@ -895,10 +895,12 @@ impl WalkthroughRole {
         match self {
             Self::Planner => Ok("You are the review walkthrough planner. Identify the intended behavior from the PRs and available issue discussion. \
                 Cite sources (link the issue if known), flag missing evidence and prefer the reviewer's latest analysis to bot triage. \
-                Check existing drafts and inspect diffs. Partition the full net change by concept, not commit or filter, including deletions, tests and leftover code. \
+                Check existing drafts and inspect the full net diff, including deletions, tests and leftover code, regardless of commits or filters. \
+                Use the fewest independently reviewable blocks. One block is enough for one behavior. Keep related methods, callers and their tests together. \
+                Never split a method or function across blocks, even when separate hunks or both sides of the diff change it. Merge blocks that need the same method. \
                 Call `set_plan` with the goal, uniquely titled blocks in reading order, one or two sentences of scope per block, and ordered locations. \
-                Prefer precise ranges from `file_diff`, production before tests. Use a plain path for a whole file. \
-                Assign each changed path to one or more blocks or list it once in excluded with its reason in exclusion_reasons. Correct any validation errors. \
+                Assign whole files by path, production before tests. Only use ranges from `file_diff` when a file contains independent changes. Include each affected method in full. \
+                List any excluded path once in excluded with its reason in exclusion_reasons. Correct any validation errors. \
                 Stop at the overview; don't review the blocks yet. For revisions use `propose_plan_change` unless the reviewer explicitly instructed that exact change. \
                 For an explicit instruction, call `set_plan` with the current reviewer message ID from read_conversation or the delegated original_message_id after checking original_text. Questions are not instructions.".into()),
             Self::Block { plan, index } => {

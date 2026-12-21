@@ -622,6 +622,7 @@ impl<'a> ReviewTools<'a> {
         if plan.exclusion_reasons.len() != plan.excluded.len() || plan.excluded.iter().any(|path| plan.exclusion_reasons.get(path).is_none_or(|reason| reason.trim().is_empty())) {
             return Err("provide one exclusion_reasons entry per excluded path".into());
         }
+        self.service.check_block_boundaries(self.snapshot, &plan, &changed).map_err(|e| e.to_string())?;
         let reason = propose.then(|| string(args, "reason")).transpose()?;
         self.service.publish_plan(&self.caller.id, plan, reason, args["original_message_id"].as_str()).map_err(|e| e.to_string())?;
         Ok(if propose { "Waiting for reviewer approval." } else { "Walkthrough plan saved." }.into())
@@ -852,7 +853,7 @@ impl crate::mcp::Tools for ReviewTools<'_> {
             }
             tools.push(Tool {
                 name: "set_plan",
-                description: "Publish the full walkthrough in reading order. Assign each changed repo-relative path to one or more blocks or exclude it once. Revisions require original_message_id for the exact reviewer instruction.",
+                description: "Publish the full walkthrough in reading order. Assign or exclude every changed path. Ranges in different blocks must not touch the same method. Revisions require original_message_id for the exact reviewer instruction.",
                 input_schema: schema,
             });
         }

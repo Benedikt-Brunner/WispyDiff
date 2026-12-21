@@ -3,6 +3,53 @@ use crate::assistant::{AgentMessage, WalkthroughBlock, WalkthroughLocation, Walk
 use std::collections::HashSet;
 
 impl PrService {
+    /// Only files assigned to different blocks need a parse. Use the reviewed blobs, not the checkout.
+    pub(crate) fn check_block_boundaries(
+        &self,
+        snapshot: &StackSnapshot,
+        plan: &WalkthroughPlan,
+        changed: &HashMap<&str, &crate::model::FileSummary>,
+    ) -> Result<()> {
+        let mut assignments = std::collections::BTreeMap::new();
+        for block in &plan.blocks {
+            for location in &block.files {
+                assignments.entry(location.path()).or_insert_with(Vec::new).push((block.title.as_str(), location));
+            }
+        }
+        let shared: Vec<_> = assignments.into_iter().filter_map(|(path, entries)| {
+            if entries.iter().all(|(title, _)| *title == entries[0].0) { return None; }
+            let file = changed[path];
+            let lang @ (Language::Php | Language::JavaScript | Language::TypeScript | Language::Tsx) = file.language? else { return None };
+            Some((file, lang, entries))
+        }).collect();
+        if shared.is_empty() { return Ok(()); }
+        let shas: Vec<_> = shared.iter().flat_map(|(f, _, _)| [f.old_blob.as_deref(), f.new_blob.as_deref()]).flatten().collect();
+        let blobs = read_blobs(&self.git(snapshot)?, &shas)?;
+        for (file, lang, entries) in shared {
+            let mut owners = HashMap::new();
+            for (side, blob) in [(Side::Left, &file.old_blob), (Side::Right, &file.new_blob)] {
+                let Some(source) = blob.as_ref().and_then(|sha| blobs.get(sha)) else { continue };
+                let ranges: Vec<_> = entries.iter().filter_map(|&(title, location)| match location {
+                    WalkthroughLocation::File(_) => Some((title, 1, u32::MAX)),
+                    WalkthroughLocation::Lines { side: s, start_line, end_line, .. } if *s == side => Some((title, *start_line, *end_line)),
+                    _ => None,
+                }).collect();
+                if ranges.is_empty() { continue; }
+                for (start, end, name) in crate::symbols::function_ranges(lang, source) {
+                    let mut titles = ranges.iter().filter_map(|&(title, a, b)| (a <= end && start <= b).then_some(title));
+                    let Some(title) = titles.next() else { continue };
+                    let previous = name.and_then(|n| owners.insert(n, title));
+                    if let Some(other) = titles.chain(previous).find(|&other| other != title) {
+                        return Err(Error::Assistant(format!(
+                            "keep `{}:{start}–{end}` ({side:?}) in one block. `{other}` and `{title}` both cover this function. Merge them or reassign the whole function.", file.path
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn replan_after_reload(&self, id: &str, assignments: HashMap<String, String>, affected: Vec<String>) -> Result<()> {
         let mut active = self.active_agents.lock().unwrap_or_else(|p| p.into_inner());
         let planner = active.get_mut(id).ok_or_else(|| Error::Assistant("turn over".into()))?;
