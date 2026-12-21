@@ -128,10 +128,13 @@ fn emit_entries(
     groups: Vec<wispy_core::inbox::InboxGroup>,
     unready: &HashSet<String>,
 ) {
-    if let Ok(mut entries) = service.inbox_entries(groups) {
-        for entry in &mut entries {
-            entry.ready &= !unready.contains(&entry.group.key());
+    match service.inbox_entries(groups) {
+        Ok(mut entries) => {
+            for entry in &mut entries {
+                entry.ready &= !unready.contains(&entry.group.key());
+            }
+            backend.emit_inbox(entries);
         }
-        backend.emit_inbox(entries);
+        Err(err) => eprintln!("inbox entries: {err}"),
     }
 }
