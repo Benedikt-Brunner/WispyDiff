@@ -59,6 +59,8 @@ fn line_draft(fx: &Fixture, line: u32, start: Option<u32>, body: &str) -> Draft 
         reply_to: None,
         as_file: false,
         assistant: false,
+        auto_owner: None,
+        change: None,
         status: DraftStatus::Draft,
         error: None,
         token: None,

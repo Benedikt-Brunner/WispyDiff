@@ -4,6 +4,7 @@ use std::fs;
 use gpui_kit::{point, px, AppContext, Entity, TestAppContext};
 use ui_c_support::*;
 use wispy_core::assistant::{CommentAction, Thread};
+use wispy_core::drafts::DraftStatus;
 use wispydiff::diff::assistant::{self, AssistantPanel};
 
 fn panel(ui: &Ui, cx: &impl AppContext) -> Entity<AssistantPanel> {
@@ -35,14 +36,6 @@ async fn open(ui: &Ui, cx: &mut TestAppContext) {
         ui.diff(cx).read(cx).assistant.is_some()
     })
     .await;
-}
-fn new_conversation(ui: &Ui, cx: &mut TestAppContext) {
-    // Anchored dropdown starts below the header label; first item center, measured in root.
-    let top = ui
-        .diff(cx)
-        .read_with(cx, |d, _| d.list.viewport_bounds().top());
-    ui.click(cx, point(px(1110.), top + px(18.)));
-    ui.click(cx, point(px(1110.), top + px(80.)));
 }
 fn latest_call(f: &Fixture) -> serde_json::Value {
     f.log()
@@ -227,10 +220,7 @@ async fn expired_signin_opens_browser_and_retries_with_full_context(cx: &mut Tes
     let error = thread.messages.last().unwrap();
     assert!(error.error && error.sign_in);
     assert!(error.text.contains("OAuth session expired"));
-    let top = ui
-        .diff(cx)
-        .read_with(cx, |d, _| d.list.viewport_bounds().top());
-    ui.click(cx, point(px(1180.), top + px(168.)));
+    click_element(&ui, cx, "assistant-sign-in");
     ui.wait(cx, "fake auth login", |_| {
         f.log()
             .iter()
@@ -245,8 +235,9 @@ async fn expired_signin_opens_browser_and_retries_with_full_context(cx: &mut Tes
     .await;
     let start = std::time::Instant::now();
     loop {
-        ui.click(cx, point(px(1160.), top + px(168.)));
-        if f.log().iter().filter(|l| l.get("prompt").is_some()).count() >= 2 {
+        ui.frame(cx);
+        if let Some(button) = ui.shown(cx, "assistant-ask-again") {
+            ui.click(cx, button.bounds().center());
             break;
         }
         assert!(start.elapsed() < TIMEOUT, "Ask again did not retry");
@@ -271,19 +262,7 @@ async fn expired_signin_opens_browser_and_retries_with_full_context(cx: &mut Tes
     ui.close(cx).await;
 }
 
-// e2e: asks Codex about the whole range, and shows failures in the thread
-#[gpui_kit::test]
-async fn codex_whole_range_hidden_files_and_failure_thread(cx: &mut TestAppContext) {
-    let f = Fixture::new();
-    f.backend.prefs().set_str("assistant.provider", "codex");
-    let ui = Ui::mount(cx, &f);
-    ui.open(cx, 2).await;
-    let files = ui.paths(cx);
-    let ext = files
-        .iter()
-        .map(|f| wispydiff::diff::extension_of(f))
-        .find(|e| e != ".php")
-        .unwrap();
+fn hide_extension(ui: &Ui, cx: &mut TestAppContext, ext: &str) {
     // Use the real filter keyboard: move through its sorted extension rows, toggle selected one.
     ui.keys(cx, "f");
     let exts = ui.diff(cx).read_with(cx, |d, _| {
@@ -298,10 +277,26 @@ async fn codex_whole_range_hidden_files_and_failure_thread(cx: &mut TestAppConte
         e.dedup();
         e
     });
-    for _ in 0..exts.iter().position(|e| e == &ext).unwrap() {
+    for _ in 0..exts.iter().position(|e| e == ext).unwrap() {
         ui.keys(cx, "down");
     }
     ui.keys(cx, "space escape");
+}
+
+// e2e: asks Codex about the whole range, and shows failures in the thread
+#[gpui_kit::test]
+async fn codex_whole_range_hidden_files_and_failure_thread(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    f.backend.prefs().set_str("assistant.provider", "codex");
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    let files = ui.paths(cx);
+    let ext = files
+        .iter()
+        .map(|f| wispydiff::diff::extension_of(f))
+        .find(|e| e != ".php")
+        .unwrap();
+    hide_extension(&ui, cx, &ext);
     let hidden: Vec<_> = files
         .iter()
         .filter(|p| p.ends_with(&ext))
@@ -446,6 +441,190 @@ async fn assistant_mcp_comments_stream_then_edit_and_delete_drafts(cx: &mut Test
     ui.close(cx).await;
 }
 
+#[gpui_kit::test]
+async fn draft_card_shows_the_commented_lines_above_the_draft(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    open(&ui, cx).await;
+    let diff = ui.diff(cx);
+    let path = "src/Module6/Service78.php";
+    let file = ui.paths(cx).iter().position(|p| p == path).unwrap();
+    let calls = serde_json::json!([
+        ["add_draft_comment", {"path":path, "start_line":48, "end_line":52, "body":"Check the whole range."}],
+        ["add_draft_comment", {"path":path, "start_line":1, "end_line":94, "body":"Long range."}]
+    ]);
+    let thread = ask(&ui, cx, &format!("tools:{calls}")).await;
+    let comments = &thread.messages.last().unwrap().comments;
+    assert!(comments.iter().all(|c| c.error.is_none()), "{comments:?}");
+    ui.wait(cx, "range drafts", |cx| ui.session.read(cx).drafts.len() == 2).await;
+    // The short range spans a deletion. The long one starts outside the hunks and can't fit.
+    for (index, lines) in [(0, 48..=52), (1, 85..=94)] {
+        click_element(&ui, cx, &format!("comment-ref-{}-1-{index}", thread.id));
+        if index == 1 {
+            ui.wait(cx, "full file", |cx| diff.read(cx).reading_split(file).is_some()).await;
+        }
+        ui.frames(cx);
+        diff.read_with(cx, |d, _| {
+            let viewport = d.list.viewport_bounds();
+            let (item, _) = d.built.items.iter().enumerate().filter(|(_, item)| matches!(item, wispydiff::diff::layout::Item::Insert(n)
+                if d.built.inserts[*n as usize].key.starts_with("draft:"))).nth(index).unwrap();
+            let card = d.list.bounds_for_item(item).expect("draft visible");
+            assert!(card.bottom() <= viewport.bottom(), "{card:?}, {viewport:?}");
+            for line in lines {
+                let top = d.reading_line_top(file, line).unwrap_or_else(|| panic!("line {line} not rendered above {card:?}"));
+                assert!(top >= viewport.top() + px(26.) && top < card.top(), "line {line} at {top:?}, viewport {viewport:?}, draft {card:?}");
+            }
+        });
+    }
+    ui.close(cx).await;
+}
+
+#[gpui_kit::test]
+async fn suggested_comment_opens_its_diff_card_and_only_acceptance_creates_a_draft(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    hide_extension(&ui, cx, ".php");
+    let hidden_count = |cx: &TestAppContext| ui.diff(cx).read_with(cx, |d, _| d.filtered().into_iter().filter(|v| *v).count());
+    let hidden = hidden_count(cx);
+    assert!(hidden > 1);
+    open(&ui, cx).await;
+    let thread = ask(&ui, cx, r#"tools:[["suggest_draft_comment",{"path":"src/Module0/Service0.php","start_line":24,"body":"Check this case."}]]"#).await;
+    let comment = &thread.messages.last().unwrap().comments[0];
+    assert_eq!(comment.error, None);
+    let id = comment.draft.as_ref().unwrap();
+    ui.wait(cx, "suggestion in diff", |cx| ui.session.read(cx).drafts.iter().any(|d| d.draft.id == *id && !d.draft.is_pending())).await;
+    click_element(&ui, cx, &format!("comment-ref-{}-1-0", thread.id));
+    ui.frame(cx);
+    assert_eq!(hidden_count(cx), hidden - 1);
+    click_element(&ui, cx, &format!("accept-{id}"));
+    ui.wait(cx, "accepted once", |cx| {
+        let drafts = &ui.session.read(cx).drafts;
+        drafts.len() == 1 && drafts[0].draft.id == *id && drafts[0].draft.is_pending()
+    }).await;
+    let assistant = panel(&ui, cx);
+    cx.update_window(ui.window, |_, window, cx| assistant.update(cx, |p, cx| p.focus_question(window, cx))).unwrap();
+    let proposal = ask(&ui, cx, r#"tools:[["list_drafts",{}],["propose_draft_change",{"ref":"d1","action":"edit","reason":"Clarify the edge case","body":"Check zero capacity."}]]"#).await;
+    assert_eq!(proposal.messages.last().unwrap().comments[0].error, None);
+    ui.wait(cx, "proposed edit leaves draft unchanged", |cx| {
+        ui.session.read(cx).drafts.iter().any(|d| d.draft.id == *id && d.draft.change.is_some() && d.draft.body == "Check this case.")
+    }).await;
+    ui.frame(cx);
+    click_element(&ui, cx, &format!("draft-change-true-{id}"));
+    ui.wait(cx, "reviewer applied edit", |cx| {
+        ui.session.read(cx).drafts.iter().any(|d| d.draft.id == *id && d.draft.change.is_none() && d.draft.body == "Check zero capacity.")
+    }).await;
+    ui.close(cx).await;
+}
+
+#[gpui_kit::test]
+async fn resolution_suggestion_opens_the_thread_and_folds_only_after_acceptance(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    let diff = ui.diff(cx);
+    ui.wait(cx, "GitHub discussion", |cx| ui.session.read(cx).threads.iter().any(|p| !p.threads.is_empty())).await;
+    let id = ui.session.read_with(cx, |s, _| s.threads.iter().flat_map(|p| &p.threads).next().unwrap().id.clone());
+    open(&ui, cx).await;
+    let calls = serde_json::json!([["list_review_threads", {}], ["suggest_resolution", {"thread_id":id, "reason":"The new threshold lacks a boundary test."}]]);
+    let chat = ask(&ui, cx, &format!("tools:{calls}")).await;
+    let comment = &chat.messages.last().unwrap().comments[0];
+    assert_eq!(comment.error, None);
+    let draft = comment.draft.as_ref().unwrap();
+    ui.wait(cx, "suggestion only", |cx| ui.session.read(cx).drafts.iter().any(|d| d.draft.id == *draft && !d.draft.is_pending())).await;
+    let link = format!("comment-ref-{}-1-0", chat.id);
+    click_element(&ui, cx, &link);
+    ui.frame(cx);
+    click_element(&ui, cx, &format!("accept-{draft}"));
+    ui.wait(cx, "folded behind a settled marker", |cx| {
+        diff.read(cx).marks.values().any(|m| m.settled && m.threads.iter().any(|t| t.id == id))
+    }).await;
+    assert!(ui.session.read_with(cx, |s, _| s.drafts.iter().any(|d| d.draft.id == *draft && d.draft.is_pending())));
+    click_element(&ui, cx, &link);
+    ui.frame(cx);
+    click_element(&ui, cx, &format!("unresolve-{id}"));
+    ui.wait(cx, "resolution undone", |cx| ui.session.read(cx).drafts.is_empty()).await;
+    let assistant = panel(&ui, cx);
+    cx.update_window(ui.window, |_, w, cx| assistant.update(cx, |p, cx| p.focus_question(w, cx))).unwrap();
+    let calls = serde_json::json!([["list_review_threads", {}], ["resolve_thread", {"thread_id":id}]]);
+    let chat = ask(&ui, cx, &format!("tools:{calls}")).await;
+    assert_eq!(chat.messages.last().unwrap().comments[0].error, None);
+    ui.wait(cx, "direct resolution folds immediately", |cx| {
+        diff.read(cx).marks.values().any(|m| m.settled && m.threads.iter().any(|t| t.id == id))
+    }).await;
+    ui.close(cx).await;
+}
+
+#[gpui_kit::test]
+async fn submit_keeps_suggestion_and_links_back_to_its_pr(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    open(&ui, cx).await;
+    let thread = ask(&ui, cx, r#"tools:[["suggest_draft_comment",{"path":"src/Module0/Service0.php","start_line":24,"body":"Check this case."}]]"#).await;
+    let id = thread.messages.last().unwrap().comments[0].draft.as_ref().unwrap();
+    ui.wait(cx, "suggestion", |cx| {
+        ui.session.read(cx).drafts.iter().any(|d| d.draft.id == *id && d.draft.status == DraftStatus::Suggested)
+    }).await;
+    let (stack, pr) = ui.session.read_with(cx, |s, _| (s.stack.as_ref().unwrap().stack_id.clone(), s.drafts[0].pr_index as usize));
+
+    ui.focus_diff(cx);
+    ui.keys(cx, "escape r");
+    ui.wait(cx, "summary focused", |cx| {
+        ui.app.read(cx).sheet.as_ref().is_some_and(|s| s.read(cx).focused() == Some(2))
+    }).await;
+    ui.input(cx, "Review summary only");
+    ui.keys(cx, &secondary("enter"));
+    ui.wait(cx, "summary submitted", |cx| ui.app.read(cx).sheet.is_none()).await;
+    let drafts = f.backend.list_drafts(stack).await.unwrap();
+    assert!(drafts.iter().any(|d| d.draft.id == *id && d.draft.status == DraftStatus::Suggested));
+
+    let diff = ui.diff(cx);
+    ui.focus_diff(cx);
+    ui.keys(cx, "[");
+    ui.wait(cx, "another PR", |cx| diff.read(cx).hi < pr).await;
+    ui.keys(cx, "r");
+    ui.wait(cx, "sheet ready", |cx| {
+        ui.app.read(cx).sheet.as_ref().is_some_and(|s| !s.read(cx).listed().is_empty())
+    }).await;
+    click_element(&ui, cx, &format!("sheet-suggestion-{id}"));
+    ui.wait(cx, "jump to the proposal", |cx| {
+        ui.app.read(cx).sheet.is_none() && diff.read(cx).lo == pr && diff.read(cx).flash.is_some()
+    }).await;
+    click_element(&ui, cx, &format!("dismiss-{id}"));
+    ui.wait(cx, "dismissed without creating a draft", |cx| ui.session.read(cx).drafts.is_empty()).await;
+    ui.close(cx).await;
+}
+
+#[gpui_kit::test]
+async fn opening_a_message_peer_waits_for_the_reviewers_next_question(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    open(&ui, cx).await;
+    let recipient = ask(&ui, cx, "Check the caller").await;
+    click_element(&ui, cx, "assistant-new");
+    let calls = serde_json::json!([["send_message", {"agent_id":recipient.id, "intent":"information", "text":"Check the capacity limit."}]]);
+    let sender = ask(&ui, cx, &format!("tools:{calls}")).await;
+    ui.wait(cx, "message visible in both conversations", |cx| {
+        let threads = &panel(&ui, cx).read(cx).threads;
+        threads.len() == 2 && threads.iter().all(|t| t.agent_messages.len() == 1)
+    }).await;
+    click_element(&ui, cx, "agent-mail");
+    click_element(&ui, cx, "agent-mail-peer");
+    let peer = active(&ui, cx).unwrap();
+    assert_eq!(peer.id, recipient.id);
+    assert_eq!(peer.agent_messages[0].sender, sender.id);
+    assert_eq!(peer.messages, recipient.messages);
+    assert!(peer.pending_mail > 0);
+    let reply = ask(&ui, cx, "Anything else?").await;
+    assert_eq!(reply.pending_mail, 0);
+    assert!(latest_call(&f)["prompt"].as_str().unwrap().contains("Check the capacity limit."));
+    assert_eq!(f.log().iter().filter(|e| e.get("prompt").is_some()).count(), 3);
+    ui.close(cx).await;
+}
+
 // e2e: shows a new conversation from its start after scrolling down a long one
 #[gpui_kit::test]
 async fn new_conversation_starts_at_top_after_long_answer(cx: &mut TestAppContext) {
@@ -459,7 +638,8 @@ async fn new_conversation_starts_at_top_after_long_answer(cx: &mut TestAppContex
         &format!("say:{}", "A long answer.\\n\\n".repeat(150)),
     )
     .await;
-    new_conversation(&ui, cx);
+    click_element(&ui, cx, "assistant-threads");
+    ui.keys(cx, "up enter");
     ui.wait(cx, "new conversation selected", |cx| {
         panel(&ui, cx).read(cx).active.is_none()
     })
@@ -479,12 +659,10 @@ async fn new_conversation_starts_at_top_after_long_answer(cx: &mut TestAppContex
         // The conversation has started: the question box asks for a follow-up.
         .find(|s| s.label() == Some("Follow up… (↵ to send, ⇧↵ for a new line)"))
         .unwrap();
-    let top = ui
-        .diff(cx)
-        .read_with(cx, |d, _| d.list.viewport_bounds().top());
+    let header_bottom = ui.shown(cx, "assistant-threads").unwrap().bounds().bottom();
     // One 21px question line + its 20px padding, 8px message gap, 10px answer padding.
     assert!(
-        answer.bounds().top() - px(59.) >= top + px(43.),
+        answer.bounds().top() - px(59.) >= header_bottom + px(8.),
         "the first question is fully below the conversation header"
     );
     assert!(answer.bounds().bottom() < input.bounds().top());
@@ -1052,8 +1230,7 @@ async fn selected_lines_attach_to_the_next_question_in_any_conversation(cx: &mut
     click_element(&ui, cx, "assistant-new");
     assert_eq!(shown_thread(&ui, cx), None);
     assert_eq!(panel(&ui, cx).read_with(cx, |p, _| p.attached.len()), 2);
-    let top = ui.diff(cx).read_with(cx, |d, _| d.list.viewport_bounds().top());
-    ui.click(cx, point(px(1110.), top + px(18.)));
+    click_element(&ui, cx, "assistant-threads");
     ui.keys(cx, "down enter");
     ui.wait(cx, "first conversation picked", |cx| shown_thread(&ui, cx) == Some(first.id.clone())).await;
     assert_eq!(panel(&ui, cx).read_with(cx, |p, _| p.attached.len()), 2);

@@ -8,7 +8,7 @@ use gpui_kit::component::input::{IndentInline, Input, InputEvent, InputState, Ou
 use gpui_kit::prelude::*;
 use gpui_kit::{
     anchored, deferred, div, px, AnyElement, App, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, FontWeight, KeyBinding, Render, SharedString, Subscription, Window,
+    FocusHandle, Focusable, FontWeight, KeyBinding, Render, SharedString, Subscription, TestSupportExt, Window,
 };
 use wispy_core::drafts::{Draft, DraftKind, DraftStatus};
 use wispy_core::github::Verdict;
@@ -16,6 +16,7 @@ use wispy_core::merge::{MergeInfo, MergeMethod, MergeOutcome, MergeRequest};
 use wispy_core::review::{Outcome, Plan, Planned};
 
 use crate::backend::{Backend, OpenedStack, PrPlan, SubmitPlan};
+use crate::diff::assistant::AssistantPanelEvent;
 use crate::logic::comments::line_label;
 use crate::logic::stack_tree::guides;
 use crate::session::Session;
@@ -970,7 +971,8 @@ impl Render for SubmitSheet {
         let guides = self.plan.as_ref().map_or_else(Vec::new, |pl| guides(pl.prs.len(), |i| pl.prs[i].parent));
         let prs: Vec<AnyElement> = guides.into_iter().enumerate().map(|(i, guide)| self.render_pr(i, guide, cx)).collect();
         let submit_label = self.submit_label(cx);
-        let _ = &self.session;
+        let suggestions: Vec<_> = self.session.read(cx).drafts.iter().enumerate()
+            .filter_map(|(i, d)| (d.draft.status == DraftStatus::Suggested || d.draft.change.is_some()).then_some(i)).collect();
         floating(820., cx)
             .max_h(gpui_kit::relative(0.76))
             .key_context("SubmitSheet")
@@ -1038,6 +1040,43 @@ impl Render for SubmitSheet {
                         }
                     }))),
             )
+            .when(!suggestions.is_empty(), |d| {
+                let count = suggestions.len();
+                let noun = if count == 1 { "suggestion" } else { "suggestions" };
+                let links = gpui_kit::uniform_list("sheet-suggestions", count, cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    let drafts = &this.session.read(cx).drafts;
+                    range.filter_map(|row| {
+                        let shown = drafts.get(suggestions[row])?;
+                        let draft = &shown.draft;
+                        let id = draft.id.clone();
+                        let path = shown.path.as_ref().or(draft.path.as_ref()).map_or("file", String::as_str);
+                        let line = line_label(shown.start_line, shown.line);
+                        let preview = match &draft.change {
+                            Some(change) if change.body.is_none() => format!("Removal suggested: {}", change.reason),
+                            Some(change) => format!("Edit suggested: {}", change.reason),
+                            None => draft.body.lines().next().unwrap_or_default().to_string(),
+                        };
+                        Some(link_button(format!("#{} · {path} {line} — {preview}", draft.pr), cx)
+                            .id(SharedString::from(format!("sheet-suggestion-{id}"))).test_support()
+                            .h(u(22.)).whitespace_nowrap().overflow_hidden().text_ellipsis()
+                            .when(this.submitting, |d| d.opacity(0.6).cursor_default())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let session = this.session.read(cx);
+                                if this.submitting || !session.drafts.iter().any(|d| d.draft.id == id && (d.draft.status == DraftStatus::Suggested || d.draft.change.is_some())) {
+                                    return;
+                                }
+                                // Every viewer subscribes to its repo’s Assistant, even when closed.
+                                if let Some(panel) = session.assistant.current() {
+                                    cx.emit(SheetEvent::Close);
+                                    panel.update(cx, |_, cx| cx.emit(AssistantPanelEvent::OpenComment(id.clone())));
+                                }
+                            })))
+                    }).collect()
+                })).w_full().h(u((count.min(3) * 22) as f32));
+                d.child(div().px(u(16.)).py(u(8.)).text_size(u(12.)).text_color(p.fg_muted)
+                    .child(format!("{count} pending {noun} won’t be submitted. Existing drafts will be sent as written."))
+                    .child(links))
+            })
             .when_some(self.error.clone(), |d, error| {
                 d.child(
                     div()

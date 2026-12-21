@@ -82,6 +82,7 @@ enum SignIn {
 pub enum AssistantPanelEvent {
     Close,
     OpenRef(CodeRef),
+    OpenComment(String),
     DraftsChanged,
     Resized,
     /// Move the panel into a window of its own / back into the diff's sidebar.
@@ -116,6 +117,7 @@ pub fn detached(cx: &App) -> bool {
 
 pub struct AssistantPanel {
     backend: Arc<Backend>,
+    session: gpui_kit::WeakEntity<Session>,
     /// The stack (PR numbers) it was opened on.
     prs: Vec<u64>,
     stack_id: String,
@@ -140,6 +142,7 @@ pub struct AssistantPanel {
     /// They stay when another conversation is shown, and go with the question.
     pub attached: Vec<AskedLines>,
     pub active: Option<String>,
+    expanded_mail: Option<usize>,
     note: Option<String>,
     pub threads: Vec<Thread>,
     pub(super) pending: Option<Pending>,
@@ -198,7 +201,7 @@ pub fn attach(viewer: &mut DiffViewer, window: &mut Window, cx: &mut Context<Dif
         None => {
             let (backend, width) = (viewer.backend.clone(), viewer.assistant_width);
             let prs: Vec<u64> = viewer.prs.iter().map(|p| p.number).collect();
-            let panel = cx.new(|cx| AssistantPanel::new(backend, prs, width, window, cx));
+            let panel = cx.new(|cx| AssistantPanel::new(backend, session.downgrade(), prs, width, window, cx));
             session.update(cx, |s, _| s.assistant.panels.insert(repo.clone(), panel.clone()));
             panel
         }
@@ -244,6 +247,7 @@ pub fn attach(viewer: &mut DiffViewer, window: &mut Window, cx: &mut Context<Dif
             let code_ref = code_ref.clone();
             this.open_ref(code_ref, window, cx);
         }
+        AssistantPanelEvent::OpenComment(id) => this.open_comment(id, cx),
         AssistantPanelEvent::DraftsChanged => this.session.update(cx, |s, cx| s.refresh_drafts(cx)),
         // New threads: the gutter markers change.
         AssistantPanelEvent::Resized => cx.notify(),
@@ -339,6 +343,106 @@ pub fn marker_at(viewer: &DiffViewer, path: &str, line: u32, cx: &App) -> Option
 }
 
 impl DiffViewer {
+    /// A draft's line can move, or be shared by several comments. Jump to its list insert by ID.
+    pub(super) fn open_comment(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(shown) = self.s(cx).drafts.iter().find(|d| d.draft.id == id) else { return };
+        let pr = shown.pr_index as usize;
+        let path = shown.path.as_ref().or(shown.draft.path.as_ref());
+        let file = path.and_then(|p| super::file_index_for(&self.view.summary.files, p));
+        let thread = shown.draft.thread_id.clone();
+        let key = thread.as_ref().map_or_else(|| format!("draft:{id}"), |thread| format!("thread:{thread}"));
+        // A later PR can remove the line without removing the file from the combined diff.
+        let missing = || file.is_none() || self.items_by_key.get(&key).and_then(|item| item.anchor.as_ref())
+            .is_some_and(|anchor| wispy_core::anchors::locate(&self.view, self.hi as u8, anchor).is_none());
+        if !(self.lo..=self.hi).contains(&pr) || (self.lo != self.hi || self.since) && missing() {
+            self.pending_comment = Some((pr, id.to_owned()));
+            self.session.update(cx, |s, cx| s.choose_range(pr, pr, None, cx));
+            return;
+        }
+        let Some(file) = file else { return };
+        self.remember(cx);
+        self.file_view = None;
+        if matches!(self.segment(file).mode, super::Mode::Collapsed | super::Mode::Hidden) {
+            self.change_layout(cx, |this, _| this.temporary = Some(this.view.summary.files[file].path.clone()));
+        }
+        if let Some(thread) = thread {
+            self.show_threads(std::slice::from_ref(&thread), cx);
+        }
+        let first = self.reveal_comment_lines(&key, cx);
+        let Some(index) = self.built.items.iter().position(|item| {
+            matches!(item, super::Item::Insert(i) if self.built.inserts[*i as usize].key == key)
+        }) else { return };
+        let row = self.built.row_of_item(index);
+        let segment = self.built.segment_at(row).unwrap();
+        let to = row - segment.start;
+        let from = first.unwrap_or(to).min(to);
+        let range = super::RowRange { file: segment.file, mode: segment.mode, from, to };
+        // A negative offset on the insert leaves empty space: GPUI starts drawing at that item.
+        let screen = (self.list.viewport_bounds().size.height / super::u_px(20., cx)).ceil() as u32;
+        self.scroll_to_row(segment.start + from.max(to.saturating_sub(screen)), if from == 0 { 0 } else { 2 }, None, cx);
+        self.set_flash(range, cx);
+        self.flash_comment = Some(key);
+        self.fit_comment = Some(index);
+    }
+
+    /// Map the start independently: deletions and folds can change the number of displayed rows.
+    fn reveal_comment_lines(&mut self, key: &str, cx: &mut Context<Self>) -> Option<u32> {
+        use super::{BaseMode, CommentKind, Mode};
+        use wispy_core::anchors::locate;
+
+        let item = self.items_by_key.get(key)?;
+        let end = item.anchor.clone()?;
+        let start = match &item.kind {
+            CommentKind::Draft(shown) => shown.start_line,
+            CommentKind::Thread { thread, .. } => thread.start_line,
+            CommentKind::Composer => None,
+        };
+        let last = locate(&self.view, self.hi as u8, &end)?;
+        let file = last.file as usize;
+        let mut first = end.clone();
+        first.line = start.unwrap_or(end.line);
+        let location = start.and_then(|_| locate(&self.view, self.hi as u8, &first)).unwrap_or_else(|| last.clone());
+        if self.segment(file).mode == Mode::Unified {
+            let from = self.unified_offset(&self.built, file, &location, Some(&first), None);
+            let to = self.unified_offset(&self.built, file, &last, Some(&end), None);
+            let split = match (from, to) {
+                (Some(a), Some(b)) => self.built.unified[&file].has_gap_between(a, b),
+                _ => location.split.is_some() && last.split.is_some(),
+            };
+            let folds = self.folds_in_range(file, &location, Some(&last), cx);
+            if split || !folds.is_empty() {
+                self.change_layout(cx, |this, _| {
+                    if split {
+                        this.overrides.insert(this.view.summary.files[file].path.clone(), BaseMode::Split);
+                    } else {
+                        this.open_folds.entry(file).or_default().extend(folds);
+                    }
+                });
+            }
+        }
+        match self.segment(file).mode {
+            Mode::Split => location.split,
+            Mode::Unified => self.unified_offset(&self.built, file, &location, Some(&first), None),
+            _ => None,
+        }
+    }
+
+    pub(super) fn fit_comment_card(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(super::Item::Insert(i)) = self.built.items.get(index) else { return };
+        if self.flash_comment.as_ref() != Some(&self.built.inserts[*i as usize].key) { return; }
+        let viewport = self.list.viewport_bounds();
+        let header = super::u_px(super::rows::HEADER, cx);
+        let space = match self.list.bounds_for_item(index) {
+            Some(card) if card.bottom() <= viewport.bottom() => return,
+            Some(card) => (viewport.size.height - card.size.height).max(header),
+            // A very tall intervening insert can put the target beyond the measured rows.
+            None => header,
+        };
+        let top = self.scroll_to_item_delta(index, -space);
+        self.record_anchor_from(top);
+        cx.notify();
+    }
+
     /// A file reference in an answer: the file's header for a whole file in the diff, else a jump.
     pub fn open_ref(&mut self, r: CodeRef, window: &mut Window, cx: &mut Context<Self>) {
         let file = self.view.summary.files.iter().position(|f| f.path == r.path);
@@ -355,13 +459,14 @@ impl DiffViewer {
 }
 
 impl AssistantPanel {
-    fn new(backend: Arc<Backend>, prs: Vec<u64>, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(backend: Arc<Backend>, session: gpui_kit::WeakEntity<Session>, prs: Vec<u64>, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let provider = if settings::pref(cx, "assistant.provider", &["claude", "codex"], "claude") == "codex" { Provider::Codex } else { Provider::Claude };
         let model = settings::get::<String>(cx, &format!("assistant.model.{}", provider_id(provider))).unwrap_or_default();
         let effort = settings::get::<String>(cx, &format!("assistant.effort.{}", provider_id(provider))).unwrap_or_default();
         let (question, subscriptions) = Self::question_box(window, cx);
         AssistantPanel {
             backend,
+            session,
             prs,
             stack_id: String::new(),
             lo: 0,
@@ -377,6 +482,7 @@ impl AssistantPanel {
             asked: HashSet::new(),
             attached: Vec::new(),
             active: None,
+            expanded_mail: None,
             note: None,
             threads: Vec::new(),
             pending: None,
@@ -442,6 +548,7 @@ impl AssistantPanel {
     /// Shows conversation `id` (None: a new one), from its latest message.
     fn show_thread(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         self.active = id;
+        self.expanded_mail = None;
         self.note = None;
         self.sign_in = None;
         self.follow = None;
@@ -930,62 +1037,84 @@ impl AssistantPanel {
         opts
     }
 
-    fn comment_cards(&self, id: &str, comments: &[CommentOutcome], opts: &RenderOptions, cx: &App) -> AnyElement {
+    fn agent_mail(&self, thread: &Thread, cx: &Context<Self>) -> Option<AnyElement> {
+        let count = thread.agent_messages.len();
+        if count == 0 { return None; }
         let p = palette(cx).clone();
+        let index = self.expanded_mail.unwrap_or(count - 1).min(count - 1);
+        let message = &thread.agent_messages[index];
+        let sent = message.sender == thread.id;
+        let peer = if sent { &message.recipient } else { &message.sender };
+        let conversation = self.threads.iter().find(|t| t.id == *peer);
+        let name: String = conversation.and_then(|t| t.messages.first())
+            .map(|m| m.text.lines().next().unwrap_or_default().chars().take(40).collect())
+            .unwrap_or_else(|| "Assistant".into());
+        let expanded = self.expanded_mail.is_some();
+        let direction = if sent { "To" } else { "From" };
+        Some(div().flex().flex_col().gap(u(4.)).text_size(u(12.))
+            .child(div().id("agent-mail").text_color(p.accent).cursor_pointer().text_ellipsis()
+                .child(format!("{}  {direction} {name} · {} of {count}", if expanded { "▾" } else { "▸" }, index + 1))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.expanded_mail = (!expanded).then_some(index);
+                    cx.notify();
+                })).test_support())
+            .when(expanded, |d| d.child(message.text.clone())
+                .when_some(message.original_text.clone(), |d, text| d.child(div().text_color(p.fg_muted).child(format!("Your request: {text}"))))
+                .when_some(conversation.filter(|_| self.pending.is_none()), |d, peer| {
+                    let id = peer.id.clone();
+                    d.child(link_button("Open conversation", cx).id("agent-mail-peer")
+                        .on_click(cx.listener(move |this, _, window, cx| this.pick("assistant-threads", id.clone(), window, cx))).test_support())
+                })
+                .child(div().flex().gap(u(6.)).children([("Previous", index.checked_sub(1)), ("Next", (index + 1 < count).then_some(index + 1))].into_iter().filter_map(|(label, target)| {
+                    let target = target?;
+                    Some(button(label, false, cx).id(label).on_click(cx.listener(move |this, _, _, cx| {
+                        this.expanded_mail = Some(target);
+                        cx.notify();
+                    })))
+                })))).into_any_element())
+    }
+
+    fn comment_cards(&self, id: &str, comments: &[CommentOutcome], cx: &Context<Self>) -> AnyElement {
+        let p = palette(cx).clone();
+        let session = self.session.upgrade();
+        let drafts = session.as_ref().map(|s| s.read(cx).drafts.as_slice()).unwrap_or_default();
         div()
             .flex()
             .flex_col()
-            .gap(u(6.))
+            .gap(u(3.))
             .children(comments.iter().enumerate().map(|(i, c)| {
-                let (action, done, failed) = match c.action {
-                    CommentAction::Add => ("Comment", "✓ draft added", "not added"),
-                    CommentAction::Edit => ("Edit", "✓ updated", "not updated"),
-                    CommentAction::Delete => ("Delete", "✓ deleted", "not deleted"),
+                let draft = c.draft.as_ref().and_then(|id| drafts.iter().find(|d| d.draft.id == *id));
+                let (status, color) = match c.action {
+                    _ if c.error.is_some() => ("Failed", p.del_fg),
+                    CommentAction::Delete => ("Deleted", p.fg_muted),
+                    _ if draft.is_none() => ("Closed", p.fg_muted),
+                    CommentAction::Suggest if draft.is_some_and(|d| d.draft.is_pending()) => ("Accepted", p.add_fg),
+                    CommentAction::Suggest => ("Suggested", p.accent),
+                    CommentAction::SuggestResolve if draft.is_some_and(|d| !d.draft.is_pending()) => ("Suggest resolve", p.accent),
+                    CommentAction::Resolve | CommentAction::SuggestResolve => ("Resolves on submit", p.add_fg),
+                    CommentAction::Propose if draft.and_then(|d| d.draft.change.as_ref()).is_some_and(|change| Some(&change.id) == c.target.as_ref()) => ("Proposed", p.accent),
+                    CommentAction::Propose => ("Closed", p.fg_muted),
+                    CommentAction::Add => ("Draft added", p.add_fg),
+                    CommentAction::Edit => ("Updated", p.add_fg),
                 };
-                let lines = c.lines.map(|(a, b)| if a == b { format!(":{a}") } else { format!(":{a}-{b}") }).unwrap_or_default();
-                // An added comment's own lines say where it is, unless they're another PR's.
-                let label = if c.action == CommentAction::Add && c.lines.is_some() { None } else { c.label.clone() };
-                let where_: Vec<String> = [c.target.clone(), label].into_iter().flatten().collect();
-                let status = match &c.error {
-                    Some(e) => format!("{failed}: {e}"),
-                    None => done.to_string(),
-                };
-                let path_ref = c.path.clone().map(|path| CodeRef { path, line: c.lines.map(|l| l.0), end: c.lines.map(|l| l.1).filter(|e| Some(*e) != c.lines.map(|l| l.0)) });
-                let refs = opts.refs.clone();
+                let label = c.error.as_ref().or(c.label.as_ref()).or(c.path.as_ref()).or(c.target.as_ref()).cloned().unwrap_or_default();
+                let short = label.rsplit('/').next().unwrap_or(&label).replace(" (whole file)", "").replace(" in #", " · #");
                 div()
+                    .id(SharedString::from(format!("comment-ref-{id}-{i}")))
                     .flex()
-                    .flex_col()
-                    .gap(u(4.))
-                    .p(u(8.))
-                    .rounded(u(6.))
-                    .border_1()
-                    .border_color(if c.error.is_some() { p.del_fg } else { p.border })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(u(6.))
-                            .text_size(u(12.))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(action))
-                            .when_some(c.path.clone(), |d, path| {
-                                let text = format!("{path}{lines}");
-                                let link = path_ref.clone().and_then(|r| refs.as_ref().and_then(|refs| (refs.resolve)(&r)));
-                                d.child(
-                                    div()
-                                        .id(SharedString::from(format!("comment-ref-{id}-{i}")))
-                                        .font_family(crate::ui::mono_family(cx))
-                                        .when(link.is_some(), |d| d.text_color(p.accent).cursor_pointer())
-                                        .child(text)
-                                        .when_some(link.zip(refs.clone()), |d, (r, refs)| {
-                                            d.on_click(move |_, window, cx| (refs.open)(&r, window, cx))
-                                        }),
-                                )
-                            })
-                            .when(!where_.is_empty(), |d| d.child(div().text_color(p.fg_muted).child(where_.join(" · "))))
-                            .child(div().text_color(if c.error.is_some() { p.del_fg } else { p.add_fg }).child(status)),
-                    )
-                    .when_some(c.body.clone(), |d, body| d.child(crate::markdown::markdown(SharedString::from(format!("comment-body-{id}-{i}")), &body, true, opts)))
+                    .items_center().gap(u(8.)).px(u(6.)).py(u(3.)).rounded(u(4.))
+                    .bg(p.bg_elevated).text_size(u(12.))
+                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(color).child(status))
+                    .child(div().flex_1().min_w_0().text_color(p.fg_muted)
+                        .when(c.error.is_none(), |d| d.font_family(crate::ui::mono_family(cx)).text_ellipsis())
+                        .child(if c.error.is_some() { label.clone() } else { short }))
+                    .when_some(draft, |d, shown| {
+                        let id = shown.draft.id.clone();
+                        d.cursor_pointer().hover(|d| d.bg(p.selection)).child("↗")
+                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx))
+                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(AssistantPanelEvent::OpenComment(id.clone()))))
+                    })
+                    .test_support()
             }))
             .into_any_element()
     }
@@ -1032,6 +1161,7 @@ impl AssistantPanel {
                 cx.notify();
             }))
             .when_some(menu, |d, menu| d.child(deferred(anchored().child(div().mt(u(20.)).child(menu)))))
+            .test_support()
             .into_any_element()
     }
 
@@ -1138,6 +1268,18 @@ fn comments_note(comments: &[CommentOutcome]) -> String {
             parts.push(format!("{} {n}", verb.to_lowercase()));
         }
     }
+    let suggested = count(CommentAction::Suggest);
+    if suggested > 0 {
+        parts.push(format!("Suggested {suggested} comment{}", if suggested == 1 { "" } else { "s" }));
+    }
+    let proposed = count(CommentAction::Propose);
+    if proposed > 0 {
+        parts.push(format!("Proposed {proposed} change{}", if proposed == 1 { "" } else { "s" }));
+    }
+    for (action, label) in [(CommentAction::Resolve, "to resolve on submit"), (CommentAction::SuggestResolve, "suggested for resolution")] {
+        let n = count(action);
+        if n > 0 { parts.push(format!("{n} thread{} {label}", if n == 1 { "" } else { "s" })); }
+    }
     let failed = comments.iter().filter(|c| c.error.is_some()).count();
     if failed > 0 {
         parts.push(format!("{failed} failed"));
@@ -1189,7 +1331,7 @@ impl Render for AssistantPanel {
                             .when(m.error, |d| d.text_color(p.del_fg))
                             .when(!m.lines.is_empty(), |d| d.child(asked_lines(&m.lines, cx)))
                             .child(body)
-                            .when(!m.comments.is_empty(), |d| d.child(self.comment_cards(&format!("{}-{i}", t.id), &m.comments, &opts, cx)))
+                            .when(!m.comments.is_empty(), |d| d.child(self.comment_cards(&format!("{}-{i}", t.id), &m.comments, cx)))
                             .when(sign_in, |d| d.child(self.render_sign_in(t.provider, cx)))
                             .into_any_element()
                     })
@@ -1229,7 +1371,7 @@ impl Render for AssistantPanel {
                         .child(answer)
                         .children(waiting)
                         .children(pd.requests.iter().enumerate().map(|(i, request)| self.render_request(i, request, cx)))
-                        .when(!pd.comments.is_empty(), |d| d.child(self.comment_cards("pending", &pd.comments, &opts, cx))),
+                        .when(!pd.comments.is_empty(), |d| d.child(self.comment_cards("pending", &pd.comments, cx))),
                 )
         });
         let about = self.view_label.clone();
@@ -1319,6 +1461,7 @@ impl Render for AssistantPanel {
                     .gap(u(8.))
                     .children(messages)
                     .children(pending)
+                    .children(active.as_ref().and_then(|t| self.agent_mail(t, cx)))
                     .when(fresh && self.pending.is_none(), |d| d.child(div().text_color(p.fg_muted).child(empty_hint))),
                 )
                 .child(gpui_kit::base::Scrollbar::vertical(&self.scroll)),
@@ -1714,7 +1857,7 @@ impl AssistantPanel {
         let row = div().flex().items_center().gap(u(8.)).text_size(u(12.));
         match &self.sign_in {
             None => row
-                .child(button(format!("Sign in to {} again", provider_name(provider)), true, cx).id("assistant-sign-in").on_click(cx.listener(move |this, _, _, cx| this.start_sign_in(provider, cx))))
+                .child(button(format!("Sign in to {} again", provider_name(provider)), true, cx).id("assistant-sign-in").on_click(cx.listener(move |this, _, _, cx| this.start_sign_in(provider, cx))).test_support())
                 .into_any_element(),
             Some(SignIn::Waiting(url)) => row
                 .child(if url.is_some() { "Finish signing in in your browser…" } else { "Starting sign-in…" })
@@ -1722,7 +1865,7 @@ impl AssistantPanel {
                 .into_any_element(),
             Some(SignIn::Done) => row
                 .child("Signed in.")
-                .child(button("Ask again", true, cx).id("assistant-ask-again").on_click(cx.listener(|this, _, _, cx| this.ask_again(cx))))
+                .child(button("Ask again", true, cx).id("assistant-ask-again").on_click(cx.listener(|this, _, _, cx| this.ask_again(cx))).test_support())
                 .into_any_element(),
             Some(SignIn::Failed(message)) => row
                 .child(div().text_color(p.del_fg).child(message.clone()))

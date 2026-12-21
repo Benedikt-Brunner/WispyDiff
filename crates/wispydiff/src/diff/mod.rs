@@ -313,7 +313,7 @@ pub struct CommentItem {
     pub anchor: Option<Anchor>,
     pub path: String,
     pub hidden: Option<HiddenThread>,
-    /// What a collapsed file counts this as ("open", a settled reason, "draft"); None: always shown.
+    /// What a collapsed file counts this as ("open", a settled reason, "suggested", "draft"); None: always shown.
     pub tally: Option<String>,
     pub kind: CommentKind,
 }
@@ -401,6 +401,10 @@ pub struct DiffViewer {
     pending_jump: Option<(usize, u32, u32)>,
     /// A jump to run once the layout it waited for is drawn.
     pending_jump_now: Option<(usize, u32, u32)>,
+    pending_comment: Option<(usize, String)>,
+    /// The card's height is only known after the list lays out the jump.
+    fit_comment: Option<usize>,
+    flash_comment: Option<String>,
 
     // ---- comments ----
     pub composer: Option<(ComposerTarget, Entity<Composer>)>,
@@ -412,6 +416,7 @@ pub struct DiffViewer {
     /// Oldest first (the saved list keeps the latest 500).
     hidden_threads: indexmap::IndexSet<String>,
     revealed: HashSet<String>,
+    agent_resolves: HashSet<String>,
     hidden_prs_seen: indexmap::IndexSet<String>,
     pub thread_replies: HashMap<String, Entity<Composer>>,
     pub unfolded: HashSet<String>,
@@ -516,6 +521,9 @@ impl DiffViewer {
             reveal_file: None,
             pending_jump: None,
             pending_jump_now: None,
+            pending_comment: None,
+            fit_comment: None,
+            flash_comment: None,
             composer: None,
             composer_rows: None,
             selection: None,
@@ -523,6 +531,7 @@ impl DiffViewer {
             hovered: None,
             hidden_threads: settings::list(cx, "hiddenThreads").into_iter().collect(),
             revealed: HashSet::new(),
+            agent_resolves: HashSet::new(),
             hidden_prs_seen,
             thread_replies: HashMap::new(),
             unfolded: HashSet::new(),
@@ -622,6 +631,11 @@ impl DiffViewer {
             self.rebuild(cx);
             self.restore_anchor(false);
             self.sync_assistant(cx);
+            if let Some((pr, id)) = self.pending_comment.take() {
+                if (self.lo, self.hi) == (pr, pr) {
+                    self.open_comment(&id, cx);
+                }
+            }
             if let Some(panel) = self.code_panel().cloned() {
                 let (view_id, stack_id, hi) = (self.view_id.clone(), self.stack_id.clone(), self.hi);
                 panel.update(cx, |p, cx| p.set_view(view_id, stack_id, hi, window, cx));
@@ -631,6 +645,9 @@ impl DiffViewer {
         }
         if self.layout_signature(cx) != self.signature {
             self.relayout(cx);
+            if let Some(panel) = &self.assistant_panel {
+                panel.update(cx, |_, cx| cx.notify());
+            }
         } else {
             cx.notify();
         }
@@ -647,6 +664,7 @@ impl DiffViewer {
             s.is_viewed(&f.content_key).hash(&mut h);
         }
         for d in &s.drafts {
+            d.draft.change.as_ref().map(|c| &c.id).hash(&mut h);
             (&d.draft.id, &d.draft.body, d.line, d.start_line, &d.path, format!("{:?}", d.draft.status)).hash(&mut h);
         }
         for t in &s.threads {
@@ -676,7 +694,9 @@ impl DiffViewer {
     /// Per file index: left out by the filter.
     pub fn filtered(&self) -> Vec<bool> {
         let filter = self.filter();
-        self.view.summary.files.iter().map(|f| !filter.off && filter_hides(&filter, &f.path)).collect()
+        self.view.summary.files.iter().map(|f| {
+            self.temporary.as_ref() != Some(&f.path) && !filter.off && filter_hides(&filter, &f.path)
+        }).collect()
     }
 
     fn mode_of_with(&self, index: usize, filtered: &[bool], cx: &App) -> Mode {
@@ -710,6 +730,15 @@ impl DiffViewer {
         (0..self.view.summary.files[file].folds.len()).filter(|i| !open.is_some_and(|o| o.contains(i))).collect()
     }
 
+    fn folds_in_range(&self, file: usize, first: &Location, last: Option<&Location>, cx: &App) -> Vec<usize> {
+        let Some(from) = first.unified else { return Vec::new() };
+        let to = last.and_then(|l| l.unified).unwrap_or(from);
+        self.shut_folds(file, cx).into_iter().filter(|&i| {
+            let fold = &self.view.summary.files[file].folds[i];
+            from < fold.offset + fold.len && to >= fold.offset
+        }).collect()
+    }
+
     /// Shows the rows of mechanical fold `fold` of `file`.
     pub fn unfold(&mut self, file: usize, fold: usize, cx: &mut Context<Self>) {
         self.change_layout(cx, |this, _| {
@@ -741,6 +770,12 @@ impl DiffViewer {
         let modes: Vec<Mode> = (0..self.view.summary.files.len()).map(|i| self.mode_of_with(i, &filtered, cx)).collect();
         let shut: Vec<Vec<usize>> = (0..self.view.summary.files.len()).map(|i| self.shut_folds(i, cx)).collect();
         let mut built = Built::new(&self.view, |i| modes[i], &self.reveals, |i| shut[i].clone());
+        // Fold once when queued, even if the reviewer opened the proposal from chat.
+        let queued: HashSet<_> = self.s(cx).drafts.iter().map(|d| &d.draft)
+            .filter(|d| d.assistant && d.kind == wispy_core::drafts::DraftKind::Resolve && d.status == wispy_core::drafts::DraftStatus::Draft)
+            .filter_map(|d| d.thread_id.clone()).collect();
+        for id in queued.difference(&self.agent_resolves) { self.revealed.remove(id); }
+        self.agent_resolves = queued;
         let items = self.comment_items(cx);
         let (placed, marks, tallies) = self.place_items(&built, &items, cx);
         built.place(placed);
@@ -1116,17 +1151,19 @@ impl DiffViewer {
                 } else {
                     Some(Anchor { pr: pr_threads.pr_index as u8, path: thread.path.clone(), side: thread.side, line: thread.line.unwrap() })
                 };
-                let hidden = self.is_hidden(thread, pr_threads.pr_index, cx).then(|| HiddenThread {
+                let queued = self.agent_resolves.contains(&thread.id);
+                let folded = queued && !self.revealed.contains(&thread.id) && !self.thread_replies.contains_key(&thread.id);
+                let hidden = (folded || self.is_hidden(thread, pr_threads.pr_index, cx)).then(|| HiddenThread {
                     id: thread.id.clone(),
-                    preview: thread_preview(thread),
-                    settled: settled_reason(thread).is_some(),
+                    preview: if queued { format!("Resolves on submit · {}", thread_preview(thread)) } else { thread_preview(thread) },
+                    settled: queued || settled_reason(thread).is_some(),
                 });
                 items.push(CommentItem {
                     key: format!("thread:{}", thread.id),
                     anchor,
                     path: thread.path.clone(),
                     hidden,
-                    tally: Some(settled_reason(thread).map(String::from).unwrap_or_else(|| "open".into())),
+                    tally: Some(if queued { "Resolves on submit" } else { settled_reason(thread).unwrap_or("open") }.into()),
                     kind: CommentKind::Thread { pr_index: pr_threads.pr_index, thread: thread.clone() },
                 });
             }
@@ -1147,7 +1184,7 @@ impl DiffViewer {
                 anchor,
                 path,
                 hidden: None,
-                tally: Some("draft".into()),
+                tally: Some(if draft.status == wispy_core::drafts::DraftStatus::Suggested { "suggested" } else { "draft" }.into()),
                 kind: CommentKind::Draft(shown.clone()),
             });
         }
@@ -1448,9 +1485,11 @@ impl DiffViewer {
         let task = self.backend.update_draft(id, Some(body), None);
         let session = self.session.clone();
         cx.spawn(async move |_, cx| {
-            if task.await.is_ok() {
-                let _ = session.update(cx, |s, cx| s.refresh_drafts(cx));
-            }
+            let result = task.await;
+            let _ = session.update(cx, |s, cx| {
+                if let Err(error) = result { s.error = Some(error); }
+                s.refresh_drafts(cx);
+            });
         })
         .detach();
     }
@@ -2072,11 +2111,13 @@ impl DiffViewer {
         let segment = self.built.segments[file].clone();
         let path = self.view.summary.files[file].path.clone();
         let shown = self.unified_offset(&self.built, file, &location, None, Some(line));
-        let needs_split = segment.mode == Mode::Collapsed || (segment.mode == Mode::Unified && shown.is_none());
-        if needs_split {
+        let tail = last.as_ref().and_then(|l| self.unified_offset(&self.built, file, l, None, Some(end)));
+        let to_split = (location.split.is_some() && shown.is_none()) || (last.as_ref().is_some_and(|l| l.split.is_some()) && tail.is_none());
+        let folds = self.folds_in_range(file, &location, last.as_ref(), cx);
+        if segment.mode == Mode::Collapsed || (segment.mode == Mode::Unified && (to_split || !folds.is_empty())) {
             self.pending_jump = Some((file, line, end));
-            let to_split = shown.is_none();
             self.change_layout(cx, |this, _| {
+                if !folds.is_empty() { this.open_folds.entry(file).or_default().extend(folds); }
                 this.expanded.insert(path.clone());
                 this.collapsed.remove(&path);
                 if to_split {
@@ -2086,9 +2127,7 @@ impl DiffViewer {
             return;
         }
         let offset = (if segment.mode == Mode::Split { location.split } else { shown }).unwrap_or(0);
-        let to = last
-            .and_then(|l| if segment.mode == Mode::Split { l.split } else { self.unified_offset(&self.built, file, &l, None, Some(end)) })
-            .unwrap_or(offset);
+        let to = (if segment.mode == Mode::Split { last.and_then(|l| l.split) } else { tail }).unwrap_or(offset);
         self.glide = None;
         // A third of a screen above it.
         let rows_above = ((self.list.viewport_bounds().size.height / 3.) / u_px(20., cx)).floor().max(0.) as u32;
@@ -2097,11 +2136,13 @@ impl DiffViewer {
     }
 
     fn set_flash(&mut self, range: RowRange, cx: &mut Context<Self>) {
+        self.flash_comment = None;
         self.flash = Some(range);
         self.flash_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(1400)).await;
             let _ = this.update(cx, |this, cx| {
                 this.flash = None;
+                this.flash_comment = None;
                 cx.notify();
             });
         }));
@@ -2692,6 +2733,9 @@ impl Render for DiffViewer {
         }
         // Read before the list lays out: rows drawn inside it can't ask the list.
         self.frame_current = self.current();
+        if let Some(index) = self.fit_comment.take() {
+            cx.defer_in(window, move |this, _, cx| this.fit_comment_card(index, cx));
+        }
         if let Some(name) = self.pending_mark.take() {
             crate::perf_marks::mark(&format!("{name}:rendered"));
             window.on_next_frame(move |_, _| crate::perf_marks::mark(&format!("{name}:first-visible")));

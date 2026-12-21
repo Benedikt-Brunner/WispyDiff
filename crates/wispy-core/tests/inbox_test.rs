@@ -512,7 +512,7 @@ async fn pr_search_scopes_to_known_repos_and_keeps_the_order() {
 }
 
 /// The installed app and a newer build share the data dir: a draft saved with a status this build
-/// doesn't know (the newer build's `suggested`) must not empty the inbox.
+/// doesn't know must not empty the inbox.
 #[test]
 fn a_draft_this_build_cannot_read_leaves_the_inbox_listed() {
     use wispy_core::drafts::{new_id, Draft, DraftKind, DraftStatus};
@@ -540,6 +540,8 @@ fn a_draft_this_build_cannot_read_leaves_the_inbox_listed() {
         reply_to: None,
         as_file: false,
         assistant: false,
+        auto_owner: None,
+        change: None,
         status: DraftStatus::Draft,
         error: None,
         token: None,
@@ -549,7 +551,7 @@ fn a_draft_this_build_cannot_read_leaves_the_inbox_listed() {
     Cache::open(&path).unwrap().put_draft(&draft).unwrap();
     let mut newer = serde_json::to_value(&draft).unwrap();
     newer["id"] = "from-a-newer-build".into();
-    newer["status"] = "suggested".into();
+    newer["status"] = "unknown-future-status".into();
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute(
