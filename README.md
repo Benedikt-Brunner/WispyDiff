@@ -60,6 +60,9 @@ Choose **Walkthrough** in Assistant or press `Shift-W`. The planner groups the s
 change. The first block starts in the background. Open any block to review it and prepare the
 next one. **All blocks** returns to the overview without stopping a running review. **Pause agents**
 holds new background work. A new commit stays outside your review until you choose **Load latest**.
+After loading, the planner checks for indirect effects and assigns related new files to existing
+blocks. Other additions stay in **New files**. Affected blocks show **Changed**. Their agents
+revisit findings and drafts automatically if started, otherwise when you first prepare the block.
 
 Both panels write local drafts and can suggest comments. Select a chat action to see the comment
 in the diff. Only accepted suggestions become drafts. The submit sheet never sends pending proposals.

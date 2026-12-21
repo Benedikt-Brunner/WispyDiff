@@ -76,6 +76,7 @@ pub struct Session {
     dismissed_version: Option<String>,
     checking: bool,
     loading_revision: bool,
+    pub(crate) loaded_revision: Option<String>,
     /// The stack bar's anchor for shift-click (a single PR picked another way becomes it).
     chip_anchor: usize,
     _listener: Task<()>,
@@ -174,6 +175,7 @@ impl Session {
             dismissed_version: None,
             checking: false,
             loading_revision: false,
+            loaded_revision: None,
             chip_anchor: 0,
             _listener: listener,
         };
@@ -369,6 +371,7 @@ impl Session {
                 let range = this.newer_range();
                 let newer = this.newer.take().unwrap();
                 let focus = newer.focus;
+                this.loaded_revision = Some(newer.stack_id.clone());
                 this.show(newer, cx);
                 if let Some((_, Some((lo, hi)), ws, _)) = range {
                     if (lo, hi) != (focus, focus) || ws { this.choose_range(lo, hi, Some(ws), cx); }

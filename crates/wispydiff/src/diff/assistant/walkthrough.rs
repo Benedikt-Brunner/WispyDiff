@@ -60,6 +60,19 @@ pub(super) struct Walk {
     queue: std::collections::VecDeque<usize>,
 }
 
+impl Walk {
+    fn mark_changed(&mut self, key: &str, blocks: Vec<String>, cx: &mut App) {
+        for id in blocks {
+            self.reviewed.remove(&id);
+            self.skipped.remove(&id);
+            self.changed.insert(id);
+        }
+        settings::set(cx, &format!("{key}.reviewed"), &self.reviewed);
+        settings::set(cx, &format!("{key}.skipped"), &self.skipped);
+        settings::set(cx, &format!("{key}.changed"), &self.changed);
+    }
+}
+
 const PLACEMENT: &str = "walkthrough.placement";
 const MARK_VIEWED: &str = "walkthrough.markViewed";
 
@@ -264,8 +277,13 @@ impl AssistantPanel {
     // discussion or reviewed mark to the new occupant of its former slot.
     pub(super) fn reconcile_plan(&mut self, thread: &Thread, cx: &mut Context<Self>) {
         let Some(plan) = &thread.plan else { return };
-        if self.planner().is_none_or(|p| p.block_ids == thread.block_ids) { return; }
+        let Some(previous) = self.planner() else { return };
+        let additional: Vec<_> = thread.changed_blocks.iter().filter(|id| !previous.changed_blocks.contains(id)).cloned().collect();
+        if previous.plan == thread.plan && additional.is_empty() { return; }
         let walk = self.walk.as_mut().unwrap();
+        if !additional.is_empty() {
+            walk.mark_changed(&format!("walkthrough.{}", thread.id), additional, cx);
+        }
         walk.queue.clear();
         walk.selected = walk.selected.min(plan.blocks.len().saturating_sub(1));
         if let Some(id) = &walk.block_id {
@@ -408,27 +426,24 @@ impl AssistantPanel {
             walk.skipped = settings::get(cx, &format!("{key}.skipped")).unwrap_or_default();
             walk.changed = settings::get(cx, &format!("{key}.changed")).unwrap_or_default();
             if settings::get::<String>(cx, &format!("{key}.head")).as_ref() != Some(&walk.head) {
-                for block in changed {
-                    walk.reviewed.remove(&block);
-                    walk.skipped.remove(&block);
-                    walk.changed.insert(block);
-                }
-                settings::set(cx, &format!("{key}.reviewed"), &walk.reviewed);
-                settings::set(cx, &format!("{key}.skipped"), &walk.skipped);
-                settings::set(cx, &format!("{key}.changed"), &walk.changed);
+                walk.mark_changed(&key, changed, cx);
                 settings::set(cx, &format!("{key}.head"), &walk.head);
             }
             walk.opened = settings::get(cx, &format!("{key}.opened")).unwrap_or_default();
             walk.paused = settings::get(cx, &format!("{key}.paused")).unwrap_or_default();
-            // Restoring a saved conversation must never itself start a paid turn.
+            // Only an explicit open or a reload in this session may start paid work.
+            let loaded = start || self.session.upgrade().is_some_and(|s| s.read(cx).loaded_revision.as_ref() == Some(&self.stack_id));
             if !walk.paused {
-                walk.attempted = self.threads.iter().map(|t| (t.id.clone(), t.pending_mail)).collect();
+                walk.attempted = self.threads.iter().filter(|t| !loaded || !t.agent_messages.iter().any(|m| {
+                    m.seq == t.pending_mail && m.sender.starts_with("loaded:")
+                })).map(|t| (t.id.clone(), t.pending_mail)).collect();
             }
             self.show_thread(Some(id), cx);
             self.save_progress(cx);
             if let Some(index) = index {
                 self.walk_block(index, false, cx);
             }
+            if loaded { self.wake_agents(cx); }
         } else if start {
             self.start_walk(cx);
         }
@@ -807,6 +822,7 @@ impl AssistantPanel {
                         })).test_support().into_any_element();
                     }
                     let label = if id == planner.id { "Planner" } else if id.starts_with("revision:") { "New commits" }
+                        else if id.starts_with("loaded:") { "Reload" }
                         else if id.starts_with("github:") { "GitHub" } else { "Assistant" };
                     div().child(label).into_any_element()
                 };

@@ -395,9 +395,18 @@ async fn new_commits_reach_planner_and_block_without_reloading_the_diff(cx: &mut
     assert!(f.log().iter().any(|e| e["tool"] == "inspect_delta" && e["result"].as_str().unwrap().contains("+New review scope")));
     click_element(&ui, cx, "walkthrough-load").await;
     ui.wait(cx, "reviewer loaded the new revision", |cx| ui.session.read(cx).newer.is_none()).await;
-    click_element(&ui, cx, "walkthrough-block-1").await;
+    ui.wait(cx, "planner and indirectly affected block reassessed", |cx| {
+        ui.session.read(cx).walkthrough.current().is_some_and(|p| {
+            let threads = &p.read(cx).threads;
+            threads.len() == 2 && threads.iter().all(|t| t.messages.len() == 6 && !t.messages[5].error && t.pending_mail == 0)
+        })
+    }).await;
     let updated = ui.session.read_with(cx, |s, _| s.walkthrough.current().unwrap());
-    assert!(updated.read_with(cx, |p, _| p.threads.iter().any(|t| Some(&t.id) == active.as_ref() && t.messages.len() == 4
+    assert_eq!(updated.read_with(cx, |p, _| p.active.clone()), active);
+    assert!(updated.read_with(cx, |p, _| p.threads.iter().any(|t| Some(&t.id) == active.as_ref() && t.changed_blocks == [t.block_ids[0].clone()]
         && t.plan.as_ref().is_some_and(|plan| plan.blocks[1].files[0].path() == "docs/NOTES.md"))));
+    assert_eq!(f.log().iter().filter(|e| e["tool"] == "replan_after_reload").count(), 1);
+    assert!(f.log().iter().any(|e| e["tool"] == "list_findings"));
+    click_element(&ui, cx, "walkthrough-block-1").await;
     ui.close(cx).await;
 }

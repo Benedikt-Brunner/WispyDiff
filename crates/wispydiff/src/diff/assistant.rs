@@ -1146,6 +1146,7 @@ impl AssistantPanel {
             Some(wispy_core::assistant::WalkthroughRole::Planner) => "Planner",
             Some(wispy_core::assistant::WalkthroughRole::Block { plan, index }) => &plan.blocks[*index].title,
             _ if peer.starts_with("revision:") => "New commits",
+            _ if peer.starts_with("loaded:") => "Reload",
             _ if peer.starts_with("github:") => "GitHub review",
             _ => "Assistant",
         };

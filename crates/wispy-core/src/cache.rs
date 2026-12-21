@@ -401,8 +401,12 @@ impl Cache {
     }
 
     pub(crate) fn enqueue(&self, message: &AgentMessage) -> Result<()> {
+        Self::insert_mail(&self.conn(), message)
+    }
+
+    fn insert_mail(conn: &rusqlite::Connection, message: &AgentMessage) -> Result<()> {
         let data = serde_json::to_string(message).map_err(Error::codec)?;
-        self.conn().execute(
+        conn.execute(
             "INSERT INTO agent_messages (sender, recipient, data) SELECT ?1, ?2, ?3
              WHERE NOT ?4 OR NOT EXISTS (SELECT 1 FROM agent_messages WHERE sender = ?1 AND recipient = ?2)",
             params![message.sender, message.recipient, data, message.sender.starts_with("revision:") || message.sender.starts_with("github:")],
@@ -453,7 +457,7 @@ impl Cache {
     }
 
     pub fn put_assistant_thread(&self, thread: &crate::assistant::Thread) -> Result<()> {
-        self.save_turn(thread, 0, 0)
+        self.save_turn(thread, 0, 0, &[])
     }
 
     pub(crate) fn archive_walkthrough(&self, threads: &[crate::assistant::Thread]) -> Result<()> {
@@ -486,16 +490,17 @@ impl Cache {
         Ok(())
     }
 
-    pub(crate) fn advance_walkthroughs(&self, threads: &[crate::assistant::Thread]) -> Result<()> {
+    pub(crate) fn advance_walkthroughs(&self, threads: &[crate::assistant::Thread], notices: &[AgentMessage]) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         for thread in threads {
             let data = serde_json::to_string(thread).map_err(Error::codec)?;
             tx.execute("UPDATE assistant_threads SET data = ?2 WHERE id = ?1", params![thread.id, data])?;
             for id in std::iter::once(&thread.id).chain(&thread.block_ids) {
-                tx.execute("DELETE FROM agent_messages WHERE recipient = ?1 AND sender LIKE 'revision:%'", [id])?;
+                tx.execute("DELETE FROM agent_messages WHERE recipient = ?1 AND (sender LIKE 'revision:%' OR (sender LIKE 'loaded:%' AND delivered = 0))", [id])?;
             }
         }
+        for notice in notices { Self::insert_mail(&tx, notice)?; }
         tx.commit()?;
         Ok(())
     }
@@ -516,7 +521,7 @@ impl Cache {
     }
 
     /// Acknowledge only the batch this turn saw, atomically with its answer.
-    pub(crate) fn save_turn(&self, thread: &crate::assistant::Thread, through: i64, decisions_through: i64) -> Result<()> {
+    pub(crate) fn save_turn(&self, thread: &crate::assistant::Thread, through: i64, decisions_through: i64, notices: &[AgentMessage]) -> Result<()> {
         let data = serde_json::to_string(thread).map_err(Error::codec)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -530,6 +535,7 @@ impl Cache {
         if decisions_through > 0 {
             tx.execute("DELETE FROM proposal_decisions WHERE recipient = ?1 AND seq <= ?2", params![thread.id, decisions_through])?;
         }
+        for notice in notices { Self::insert_mail(&tx, notice)?; }
         tx.commit()?;
         Ok(())
     }

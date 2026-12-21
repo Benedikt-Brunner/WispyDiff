@@ -945,6 +945,9 @@ pub struct Thread {
     /// Block IDs whose assignments need another look on this head.
     #[serde(default)]
     pub changed_blocks: Vec<String>,
+    /// Newly added paths the planner may distribute without regrouping existing work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload_scope: Option<Vec<String>>,
     /// Ordered stops published by this block, independent of the planner's assignment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locations: Vec<WalkthroughLocation>,

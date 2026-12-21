@@ -1085,6 +1085,7 @@ impl PrService {
             }).collect();
             planner.plan = Some(plan);
             planner.plan_change = None;
+            planner.reload_scope = None;
         }
     }
 
@@ -1258,6 +1259,7 @@ impl PrService {
                     archived: false,
                     findings: Vec::new(),
                     changed_blocks: Vec::new(),
+                    reload_scope: None,
                     locations: Vec::new(),
                     walkthrough: role,
                     plan: None,
@@ -1277,6 +1279,17 @@ impl PrService {
                 (thread, Some(context))
             }
         };
+        let (through, pending) = self.cache.pending_messages(&thread.id)?;
+        let reload_planner = pending.iter().find_map(|m| m.sender.strip_prefix("loaded:"));
+        if let (Some(id), Some(WalkthroughRole::Block { .. })) = (reload_planner, &thread.walkthrough) {
+            // A foreground turn may have finished while the planner redistributed new files.
+            let planner = self.cache.assistant_thread(id)?.filter(|p| !p.archived && p.walkthrough_head.as_ref() == Some(head))
+                .ok_or_else(|| Error::Assistant("walkthrough revision changed".into()))?;
+            let index = planner.block_ids.iter().position(|id| id == &thread.id).ok_or_else(|| Error::Assistant("block no longer in plan".into()))?;
+            let plan = planner.plan.ok_or_else(|| Error::Assistant("no plan".into()))?;
+            thread.walkthrough = Some(WalkthroughRole::Block { plan, index });
+            thread.revised = true;
+        }
         // Follow-ups resume the CLI session, which already has the context.
         let context = context.or_else(|| thread.unsent_context.take()).map(|c| Context { contexts: statuses.clone(), ..c });
         let selections: Vec<crate::assistant::Selection> = lines.iter().map(|(s, _)| s.clone()).collect();
@@ -1295,7 +1308,6 @@ impl PrService {
                 format!("{changes}{}", question_prompt(&selections, question))
             }
         };
-        let (through, pending) = self.cache.pending_messages(&thread.id)?;
         if thread.walkthrough.is_some() {
             let _version = self.current_walkthrough(&thread)?;
             self.cache.load_mail(&mut thread)?;
@@ -1303,6 +1315,12 @@ impl PrService {
             if thread.revised {
                 let assignment = serde_json::to_string(&(&thread.walkthrough, &thread.plan)).map_err(Error::codec)?;
                 prompt = format!("Current checkout: {head}. Current assignment (JSON): {assignment}. Recheck earlier conclusions against this checkout.\nQuestion: {prompt}");
+            }
+            if let Some(paths) = &thread.reload_scope {
+                let paths = serde_json::to_string(paths).map_err(Error::codec)?;
+                prompt = format!("New paths (JSON): {paths}\nInspect the loaded changes with file_diff, list_findings and list_drafts. Call replan_after_reload once to place related new files and flag blocks affected indirectly, even if their files did not change. Explain the impact. Use propose_plan_change for other regrouping.\n{prompt}");
+            } else if reload_planner.is_some() && matches!(thread.walkthrough, Some(WalkthroughRole::Block { .. })) {
+                prompt = format!("Reassess this block against the loaded revision. Check file_diff, list_findings and list_drafts. Refresh set_locations and update_finding with evidence. Withdraw obsolete pending suggestions and your untouched automatic drafts via delete_draft with a reason. For protected drafts use propose_draft_change instead. Explain what changed and what still applies.\n{prompt}");
             }
         }
         let chains = if automatic {
@@ -1429,9 +1447,18 @@ impl PrService {
             Err(err) => (err.to_string(), true),
         };
         let sign_in = error && crate::assistant::needs_sign_in(thread.provider, &text);
-        thread.messages.push(Message { role: "assistant".into(), text, at: now(), error, sign_in, comments, lines: Vec::new() });
         let (mail, decisions) = if error { (0, 0) } else { (through, decisions_through) };
-        self.cache.save_turn(&thread, mail, decisions)?;
+        let mut notices = Vec::new();
+        if reload_planner == Some(thread.id.as_str()) && !error {
+            thread.reload_scope = None;
+            for id in &thread.changed_blocks {
+                if thread.block_ids.contains(id) {
+                    notices.push(walkthrough::reload_notice(&thread.id, id, format!("Recheck this block after reload. Planner: {text}")));
+                }
+            }
+        }
+        thread.messages.push(Message { role: "assistant".into(), text, at: now(), error, sign_in, comments, lines: Vec::new() });
+        self.cache.save_turn(&thread, mail, decisions, &notices)?;
         self.cache.load_mail(&mut thread)?;
         Ok(thread)
     }

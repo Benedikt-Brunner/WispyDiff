@@ -1,8 +1,38 @@
 use super::*;
-use crate::assistant::{WalkthroughBlock, WalkthroughLocation, WalkthroughPlan};
+use crate::assistant::{AgentMessage, WalkthroughBlock, WalkthroughLocation, WalkthroughPlan};
 use std::collections::HashSet;
 
 impl PrService {
+    pub(crate) fn replan_after_reload(&self, id: &str, assignments: HashMap<String, String>, affected: Vec<String>) -> Result<()> {
+        let mut active = self.active_agents.lock().unwrap_or_else(|p| p.into_inner());
+        let planner = active.get_mut(id).ok_or_else(|| Error::Assistant("turn over".into()))?;
+        let scope = planner.reload_scope.as_ref().ok_or_else(|| Error::Assistant("no pending reload".into()))?;
+        let plan = planner.plan.as_mut().ok_or_else(|| Error::Assistant("no plan".into()))?;
+        let count = plan.blocks.len() - usize::from(!scope.is_empty());
+        let titles: HashMap<_, _> = plan.blocks[..count].iter().enumerate().map(|(i, b)| (b.title.clone(), i)).collect();
+        if assignments.keys().any(|path| !scope.contains(path)) || assignments.values().chain(&affected).any(|title| !titles.contains_key(title)) {
+            return Err(Error::Assistant("use only new paths and exact existing block titles; propose other regrouping separately".into()));
+        }
+        if !assignments.is_empty() {
+            if self.cache.assistant_thread(&planner.block_ids[count])?.is_some() {
+                return Err(Error::Assistant("the new files block has already started; use propose_plan_change".into()));
+            }
+            let mut extra = plan.blocks.pop().unwrap();
+            extra.files.retain(|file| {
+                let Some(title) = assignments.get(file.path()) else { return true };
+                plan.blocks[titles[title]].files.push(file.clone());
+                false
+            });
+            if extra.files.is_empty() { planner.block_ids.pop(); } else { plan.blocks.push(extra); }
+        }
+        for title in assignments.values().chain(&affected) {
+            let block = &planner.block_ids[titles[title]];
+            if !planner.changed_blocks.contains(block) { planner.changed_blocks.push(block.clone()); }
+        }
+        planner.reload_scope = None;
+        Ok(())
+    }
+
     pub(crate) fn record_finding(&self, agent: &str, finding: crate::assistant::Finding) -> Result<()> {
         let mut active = self.active_agents.lock().unwrap_or_else(|p| p.into_inner());
         let thread = active.get_mut(agent).ok_or_else(|| Error::Assistant("turn over".into()))?;
@@ -101,10 +131,14 @@ impl PrService {
         let mut versions = self.walkthrough_versions.write().unwrap_or_else(|p| p.into_inner());
         let mut threads = self.cache.assistant_threads(old.repo_slug())?;
         let mut updates = Vec::new();
+        let mut notices = Vec::new();
         for (id, _, head, before, after) in &ranges {
             let Some(planner) = threads.iter_mut().find(|t| t.id == *id) else { continue };
             let Some(plan) = planner.plan.as_mut() else { continue };
-            planner.changed_blocks = revise(plan, &mut planner.block_ids, before, after);
+            let (changed, added, paths) = revise(plan, &mut planner.block_ids, before, after);
+            planner.changed_blocks = changed;
+            planner.reload_scope = Some(added);
+            notices.push(reload_notice(id, id, format!("Loaded revision. Changed or removed paths: {}", serde_json::to_string(&paths).map_err(Error::codec)?)));
             planner.plan_change = None;
             let ids = planner.block_ids.clone();
             let changed = planner.changed_blocks.clone();
@@ -122,17 +156,26 @@ impl PrService {
                 updates.push(t.clone());
             }
         }
-        self.cache.advance_walkthroughs(&updates)?;
+        self.cache.advance_walkthroughs(&updates, &notices)?;
         for (_, prs, head, _, _) in ranges { versions.insert((old.repo_slug().to_string(), prs), head); }
         Ok(())
     }
 }
 
+pub(super) fn reload_notice(planner: &str, recipient: &str, text: String) -> AgentMessage {
+    AgentMessage {
+        seq: 0, sender: format!("loaded:{planner}"), recipient: recipient.to_owned(), chains: vec![crate::drafts::new_id()],
+        text, intent: "information".into(), original_message_id: None, original_text: None,
+    }
+}
+
 // Keep conceptual assignments. Fall back to whole files where a line anchor may
 // have moved, and make new scope explicit rather than guessing where it belongs.
-fn revise(plan: &mut WalkthroughPlan, ids: &mut Vec<String>, before: &DiffView, after: &DiffView) -> Vec<String> {
-    let old: HashMap<_, _> = before.summary.files.iter().map(|f| (&f.path, f)).collect();
+fn revise(plan: &mut WalkthroughPlan, ids: &mut Vec<String>, before: &DiffView, after: &DiffView) -> (Vec<String>, Vec<String>, Vec<String>) {
     let files: HashMap<_, _> = after.summary.files.iter().map(|f| (&f.path, f)).collect();
+    let paths: HashSet<_> = before.summary.files.iter().filter(|old| {
+        files.get(&old.path).is_none_or(|f| old.old_blob != f.old_blob || old.new_blob != f.new_blob || old.status != f.status)
+    }).map(|f| f.path.clone()).collect();
     let mut covered = HashSet::new();
     let mut changed = Vec::new();
     let mut kept = Vec::new();
@@ -141,9 +184,9 @@ fn revise(plan: &mut WalkthroughPlan, ids: &mut Vec<String>, before: &DiffView, 
         let mut seen = HashSet::new();
         block.files.retain_mut(|loc| {
             let path = loc.path().to_string();
-            let Some(file) = files.get(&path) else { affected = true; return false };
+            if !files.contains_key(&path) { affected = true; return false; }
             covered.insert(path.clone());
-            if old.get(&path).is_none_or(|f| f.old_blob != file.old_blob || f.new_blob != file.new_blob || f.status != file.status) {
+            if paths.contains(&path) {
                 affected = true;
                 *loc = WalkthroughLocation::File(path);
             }
@@ -156,11 +199,12 @@ fn revise(plan: &mut WalkthroughPlan, ids: &mut Vec<String>, before: &DiffView, 
     }
     plan.excluded.retain(|path| files.contains_key(path) && covered.insert(path.clone()));
     plan.exclusion_reasons.retain(|path, _| files.contains_key(path));
-    let extra: Vec<_> = after.summary.files.iter().filter(|f| !covered.contains(&f.path)).map(|f| WalkthroughLocation::File(f.path.clone())).collect();
-    if !extra.is_empty() {
+    let added: Vec<_> = after.summary.files.iter().filter(|f| !covered.contains(&f.path)).map(|f| f.path.clone()).collect();
+    if !added.is_empty() {
+        let extra = added.iter().cloned().map(WalkthroughLocation::File).collect();
         kept.push(crate::drafts::new_id());
         plan.blocks.push(WalkthroughBlock { title: format!("New files · {}", plan.blocks.len() + 1), description: "Added since the previous review. Check how these files affect the existing blocks.".into(), files: extra });
     }
     *ids = kept;
-    changed
+    (changed, added, paths.into_iter().collect())
 }

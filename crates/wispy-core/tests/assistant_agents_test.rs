@@ -161,6 +161,25 @@ fn agents_discover_stack_peers_and_queue_verified_requests_until_a_successful_tu
     assert_eq!(retained.walkthrough_head.as_ref(), Some(revision));
     assert_eq!(retained.messages.len(), assessment.messages.len());
     assert!(retained.reload.is_none());
+    assert!(revised.pending_mail > 0);
+    let calls = json!([
+        ["replan_after_reload", {"assignments":{"a":"Migration"}, "affected":[]}],
+        ["replan_after_reload", {"assignments":{"c":"Unknown"}, "affected":[]}],
+        ["replan_after_reload", {"assignments":{"c":"Migration"}, "affected":["Migration"]}]
+    ]);
+    let replanned = service.ask(&latest, (0, 0), Some(&planner.id), None, &[], &format!("tools:{calls}"), |_| {}).unwrap();
+    let reply = &replanned.messages.last().unwrap().text;
+    assert_eq!(reply.matches(": error:").count(), 2, "{reply}");
+    assert_eq!(replanned.block_ids, revised.block_ids);
+    assert_eq!(replanned.plan.as_ref().unwrap().blocks[1].files.len(), 1);
+    assert_eq!(replanned.plan.as_ref().unwrap().blocks[1].files[0].path(), "b");
+    assert_eq!(replanned.changed_blocks, [block.id.clone()]);
+    assert_eq!(replanned.plan.as_ref().unwrap().blocks[0].files[1].path(), "c");
+    assert_eq!(replanned.pending_mail, 0);
+    let checked = service.follow_up_mail(&latest, (0, 0), &block.id, |_| {}).unwrap();
+    assert_eq!(checked.messages.len(), retained.messages.len() + 2);
+    assert_eq!(checked.walkthrough, Some(WalkthroughRole::Block { plan: replanned.plan.unwrap(), index: 0 }));
+    service.follow_up_mail(&latest, (0, 0), &block.id, |_| panic!("duplicate reassessment")).unwrap();
     assert!(service.ask(&single, (0, 0), Some(&block.id), None, &[], "stale", |_| panic!()).is_err());
     assert!(service.reset_walkthrough_session(&block.id).is_err());
     let failed = service.ask(&latest, (0, 0), Some(&block.id), None, &[], "fail", |_| {}).unwrap();

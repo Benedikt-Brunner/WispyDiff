@@ -693,6 +693,16 @@ impl crate::mcp::Tools for ReviewTools<'_> {
             });
         }
         if matches!(self.caller.walkthrough, Some(WalkthroughRole::Planner)) {
+            if self.caller.reload_scope.is_some() {
+                tools.push(Tool {
+                    name: "replan_after_reload",
+                    description: "Map newly added paths to exact existing block titles in assignments. Omitted paths stay in New files. List indirectly affected block titles in affected. Directly changed blocks and recipients of new files are rechecked automatically. Use {} and [] if none.",
+                    input_schema: json!({"type":"object", "properties": {
+                        "assignments":{"type":"object", "additionalProperties":{"type":"string"}},
+                        "affected":{"type":"array", "items":{"type":"string"}}
+                    }, "required":["assignments","affected"]}),
+                });
+            }
             let mut schema = json!({
                     "type": "object",
                     "properties": {
@@ -774,6 +784,12 @@ impl crate::mcp::Tools for ReviewTools<'_> {
             }
             "list_agents" | "read_conversation" | "send_message" => self.agent_tool(name, args),
             "list_findings" | "update_finding" if self.caller.walkthrough.is_some() => self.finding_tool(name, args),
+            "replan_after_reload" if self.caller.reload_scope.is_some() => {
+                let assignments = serde_json::from_value(args["assignments"].clone()).map_err(|e| e.to_string())?;
+                let affected = serde_json::from_value(args["affected"].clone()).map_err(|e| e.to_string())?;
+                self.service.replan_after_reload(&self.caller.id, assignments, affected).map_err(|e| e.to_string())?;
+                Ok("Reload plan updated.".into())
+            }
             "set_plan" => self.set_plan(args, false),
             "set_locations" => self.set_locations(args),
             "propose_plan_change" => self.set_plan(args, true),

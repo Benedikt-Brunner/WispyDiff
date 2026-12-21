@@ -63,6 +63,13 @@ def main(provider):
     if "Automatic follow-up, no new reviewer instruction." in prompt:
         mail = json.loads(prompt.splitlines()[0].split(": ", 1)[1])
         answer = f"Assessed {len(mail)} updates."
+        if any(m["sender"].startswith("loaded:") for m in mail):
+            tools = Tools(provider, args)
+            if "New paths (JSON):" in prompt:
+                tools.call("replan_after_reload", {"assignments": {}, "affected": ["First part"]})
+            else:
+                tools.call("list_findings", {})
+                tools.call("list_drafts", {})
         revisions = [m["sender"].removeprefix("revision:") for m in mail if m["sender"].startswith("revision:")]
         if revisions:
             tools = Tools(provider, args)
