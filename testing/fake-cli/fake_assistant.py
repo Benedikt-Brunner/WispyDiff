@@ -65,17 +65,20 @@ def main(provider):
         answer = f"Assessed {len(mail)} updates."
         if any(m["sender"].startswith("loaded:") for m in mail):
             tools = Tools(provider, args)
+            ok, patch = tools.call("inspect_delta", {})
             if "New paths (JSON):" in prompt:
                 tools.call("replan_after_reload", {"assignments": {}, "affected": ["First part"]})
             else:
                 tools.call("list_findings", {})
                 tools.call("list_drafts", {})
-        revisions = [m["sender"].removeprefix("revision:") for m in mail if m["sender"].startswith("revision:")]
-        if revisions:
-            tools = Tools(provider, args)
-            ok, patch = tools.call("inspect_delta", {"revision": revisions[-1]})
-            if ok and patch:
-                tools.call("recommend_reload", {"revision": revisions[-1], "reason": "The new patch changes the review scope."})
+                impact, reason = "needs_review", "The patch adds new behavior."
+                if ok and "+New review scope" in patch:
+                    impact, reason = "no_impact", "Only the notes changed."
+                elif ok and "+Requested fix" in patch:
+                    impact, reason = "feedback_applied", "Only the requested guard changed."
+                elif ok and "+Renamed variable" in patch:
+                    impact, reason = "mechanical", "Only a local variable changed names."
+                tools.call("assess_block", {"impact": impact, "reason": reason})
         if mail[0]["text"] == "relay":
             Tools(provider, args).call("send_message", {
                 "agent_id": mail[0]["sender"], "text": "relay", "intent": "information",

@@ -428,6 +428,7 @@ pub struct DiffViewer {
     /// Oldest first (the saved list keeps the latest 500).
     hidden_threads: indexmap::IndexSet<String>,
     revealed: HashSet<String>,
+    agent_resolves: HashSet<String>,
     hidden_prs_seen: indexmap::IndexSet<String>,
     pub thread_replies: HashMap<String, Entity<Composer>>,
     pub unfolded: HashSet<String>,
@@ -543,6 +544,7 @@ impl DiffViewer {
             hovered: None,
             hidden_threads: settings::list(cx, "hiddenThreads").into_iter().collect(),
             revealed: HashSet::new(),
+            agent_resolves: HashSet::new(),
             hidden_prs_seen,
             thread_replies: HashMap::new(),
             unfolded: HashSet::new(),
@@ -793,6 +795,12 @@ impl DiffViewer {
         let modes: Vec<Mode> = (0..self.view.summary.files.len()).map(|i| self.mode_of_with(i, &filtered, cx)).collect();
         let shut: Vec<Vec<usize>> = (0..self.view.summary.files.len()).map(|i| self.shut_folds(i, cx)).collect();
         let mut built = Built::new(&self.view, |i| modes[i], &self.reveals, |i| shut[i].clone());
+        // Fold once when queued, even if the reviewer opened the proposal from chat.
+        let queued: HashSet<_> = self.s(cx).drafts.iter().map(|d| &d.draft)
+            .filter(|d| d.assistant && d.kind == wispy_core::drafts::DraftKind::Resolve && d.status == wispy_core::drafts::DraftStatus::Draft)
+            .filter_map(|d| d.thread_id.clone()).collect();
+        for id in queued.difference(&self.agent_resolves) { self.revealed.remove(id); }
+        self.agent_resolves = queued;
         let items = self.comment_items(cx);
         let (placed, marks, tallies) = self.place_items(&built, &items, cx);
         built.place(placed);
@@ -1168,17 +1176,19 @@ impl DiffViewer {
                 } else {
                     Some(Anchor { pr: pr_threads.pr_index as u8, path: thread.path.clone(), side: thread.side, line: thread.line.unwrap() })
                 };
-                let hidden = self.is_hidden(thread, pr_threads.pr_index, cx).then(|| HiddenThread {
+                let queued = self.agent_resolves.contains(&thread.id);
+                let folded = queued && !self.revealed.contains(&thread.id) && !self.thread_replies.contains_key(&thread.id);
+                let hidden = (folded || self.is_hidden(thread, pr_threads.pr_index, cx)).then(|| HiddenThread {
                     id: thread.id.clone(),
-                    preview: thread_preview(thread),
-                    settled: settled_reason(thread).is_some(),
+                    preview: if queued { format!("Resolves on submit · {}", thread_preview(thread)) } else { thread_preview(thread) },
+                    settled: queued || settled_reason(thread).is_some(),
                 });
                 items.push(CommentItem {
                     key: format!("thread:{}", thread.id),
                     anchor,
                     path: thread.path.clone(),
                     hidden,
-                    tally: Some(settled_reason(thread).map(String::from).unwrap_or_else(|| "open".into())),
+                    tally: Some(if queued { "Resolves on submit" } else { settled_reason(thread).unwrap_or("open") }.into()),
                     kind: CommentKind::Thread { pr_index: pr_threads.pr_index, thread: thread.clone() },
                 });
             }
@@ -1500,9 +1510,11 @@ impl DiffViewer {
         let task = self.backend.update_draft(id, Some(body), None);
         let session = self.session.clone();
         cx.spawn(async move |_, cx| {
-            if task.await.is_ok() {
-                let _ = session.update(cx, |s, cx| s.refresh_drafts(cx));
-            }
+            let result = task.await;
+            let _ = session.update(cx, |s, cx| {
+                if let Err(error) = result { s.error = Some(error); }
+                s.refresh_drafts(cx);
+            });
         })
         .detach();
     }

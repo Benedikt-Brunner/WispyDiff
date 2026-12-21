@@ -1,7 +1,7 @@
 //! A range's walkthrough uses the same streaming chat, model picker and review tools as Assistant.
 use super::*;
 use gpui_kit::component::input::{self, Input, InputState};
-use wispy_core::assistant::{WalkthroughBlock, WalkthroughLocation, WalkthroughPlan, WalkthroughRole};
+use wispy_core::assistant::{Impact, WalkthroughBlock, WalkthroughLocation, WalkthroughPlan, WalkthroughRole};
 use wispy_core::drafts::DraftStatus;
 use wispy_core::github::Side;
 
@@ -46,6 +46,7 @@ pub(super) struct Walk {
     scroll: gpui_kit::UniformListScrollHandle,
     reviewed: HashSet<String>,
     changed: HashSet<String>,
+    checking: HashSet<String>,
     history: Vec<Thread>,
     history_index: Option<usize>,
     finding_index: Option<usize>,
@@ -61,16 +62,41 @@ pub(super) struct Walk {
 }
 
 impl Walk {
-    fn mark_changed(&mut self, key: &str, blocks: Vec<String>, cx: &mut App) {
-        for id in blocks {
-            self.reviewed.remove(&id);
-            self.skipped.remove(&id);
-            self.changed.insert(id);
+    fn apply_assessments(&mut self, planner: &Thread, threads: &[Thread], cx: &mut App) {
+        let key = format!("walkthrough.{}", planner.id);
+        // An unfinished check on an older head cannot be cleared by a later cosmetic patch.
+        if settings::get::<String>(cx, &format!("{key}.head")).as_ref() != Some(&self.head) {
+            self.changed.extend(self.checking.drain());
+            settings::set(cx, &format!("{key}.head"), &self.head);
         }
+        for id in &planner.changed_blocks {
+            if settings::get::<String>(cx, &format!("walkthrough.{id}.decision")).as_ref() == Some(&self.head) { continue; }
+            if !self.reviewed.contains(id) && !self.skipped.contains(id) { continue; }
+            let Some(a) = threads.iter().find(|t| &t.id == id).and_then(|t| t.assessment.as_ref()) else {
+                self.checking.insert(id.clone());
+                continue;
+            };
+            self.checking.remove(id);
+            if a.impact == Impact::NeedsReview { self.changed.insert(id.clone()); }
+        }
+        self.reviewed.retain(|id| !self.changed.contains(id));
+        self.skipped.retain(|id| !self.changed.contains(id));
+        settings::set(cx, &format!("{key}.checking"), &self.checking);
         settings::set(cx, &format!("{key}.reviewed"), &self.reviewed);
         settings::set(cx, &format!("{key}.skipped"), &self.skipped);
         settings::set(cx, &format!("{key}.changed"), &self.changed);
     }
+}
+
+fn assessment_label(thread: &Thread) -> Option<String> {
+    let a = thread.assessment.as_ref()?;
+    let label = match a.impact {
+        Impact::FeedbackApplied => "Feedback applied",
+        Impact::Mechanical => "Mechanical change",
+        Impact::NoImpact => "No impact",
+        Impact::NeedsReview => "Significant change",
+    };
+    Some(format!("{label} · {}", a.reason))
 }
 
 const PLACEMENT: &str = "walkthrough.placement";
@@ -117,6 +143,7 @@ impl DiffViewer {
                     scroll: gpui_kit::UniformListScrollHandle::new(),
                     reviewed: HashSet::new(),
                     changed: HashSet::new(),
+                    checking: HashSet::new(),
                     history: Vec::new(),
                     history_index: None,
                     finding_index: None,
@@ -278,12 +305,8 @@ impl AssistantPanel {
     pub(super) fn reconcile_plan(&mut self, thread: &Thread, cx: &mut Context<Self>) {
         let Some(plan) = &thread.plan else { return };
         let Some(previous) = self.planner() else { return };
-        let additional: Vec<_> = thread.changed_blocks.iter().filter(|id| !previous.changed_blocks.contains(id)).cloned().collect();
-        if previous.plan == thread.plan && additional.is_empty() { return; }
+        if previous.plan == thread.plan { return; }
         let walk = self.walk.as_mut().unwrap();
-        if !additional.is_empty() {
-            walk.mark_changed(&format!("walkthrough.{}", thread.id), additional, cx);
-        }
         walk.queue.clear();
         walk.selected = walk.selected.min(plan.blocks.len().saturating_sub(1));
         if let Some(id) = &walk.block_id {
@@ -383,6 +406,9 @@ impl AssistantPanel {
     }
 
     pub(super) fn turn_finished(&mut self, turn: &Turn, cx: &mut Context<Self>) {
+        if let Some(planner) = self.threads.iter().find(|t| t.walkthrough == Some(WalkthroughRole::Planner) && !t.changed_blocks.is_empty()) {
+            self.walk.as_mut().unwrap().apply_assessments(planner, &self.threads, cx);
+        }
         self.save_progress(cx);
         if let Turn::Prepare(index) = turn { self.walk.as_mut().unwrap().preparing.remove(index); }
         self.wake_agents(cx);
@@ -415,20 +441,17 @@ impl AssistantPanel {
         threads.retain(|t| !t.archived && t.walkthrough_head.as_ref() == Some(&walk.head));
         self.threads = threads;
         let start = walk.start;
-        if let Some(planner) = self.planner() {
+        if let Some(planner) = self.threads.iter().find(|t| t.walkthrough == Some(WalkthroughRole::Planner)) {
             let key = format!("walkthrough.{}", planner.id);
             let id = planner.id.clone();
-            let changed = planner.changed_blocks.clone();
             let saved = settings::get::<String>(cx, &format!("{key}.block"));
             let index = saved.map_or_else(|| settings::get::<usize>(cx, &format!("{key}.block")), |id| planner.block_ids.iter().position(|b| *b == id));
             let walk = self.walk.as_mut().unwrap();
             walk.reviewed = settings::get(cx, &format!("{key}.reviewed")).unwrap_or_default();
             walk.skipped = settings::get(cx, &format!("{key}.skipped")).unwrap_or_default();
             walk.changed = settings::get(cx, &format!("{key}.changed")).unwrap_or_default();
-            if settings::get::<String>(cx, &format!("{key}.head")).as_ref() != Some(&walk.head) {
-                walk.mark_changed(&key, changed, cx);
-                settings::set(cx, &format!("{key}.head"), &walk.head);
-            }
+            walk.checking = settings::get(cx, &format!("{key}.checking")).unwrap_or_default();
+            walk.apply_assessments(planner, &self.threads, cx);
             walk.opened = settings::get(cx, &format!("{key}.opened")).unwrap_or_default();
             walk.paused = settings::get(cx, &format!("{key}.paused")).unwrap_or_default();
             // Only an explicit open or a reload in this session may start paid work.
@@ -468,6 +491,7 @@ impl AssistantPanel {
                         walk.queue.clear();
                         walk.reviewed.clear();
                         walk.changed.clear();
+                        walk.checking.clear();
                         walk.skipped.clear();
                         walk.opened.clear();
                         walk.attempted.clear();
@@ -610,7 +634,7 @@ impl AssistantPanel {
             match walk.filter {
                 Filter::All => true,
                 Filter::Remaining => !walk.reviewed.contains(id) && !walk.skipped.contains(id),
-                Filter::Attention => walk.changed.contains(id) || attention.contains(id),
+                Filter::Attention => walk.changed.contains(id) || walk.checking.contains(id) || attention.contains(id),
             }
         }).collect()
     }
@@ -707,6 +731,9 @@ impl AssistantPanel {
         walk.reviewed.remove(block);
         walk.skipped.remove(block);
         walk.changed.remove(block);
+        walk.checking.remove(block);
+        settings::set(cx, &format!("walkthrough.{block}.decision"), &walk.head);
+        settings::set(cx, &format!("walkthrough.{id}.checking"), &walk.checking);
         settings::set(cx, &format!("walkthrough.{id}.changed"), &walk.changed);
         if skip { walk.skipped.insert(block.clone()); } else { walk.reviewed.insert(block.clone()); }
         let seen = self.threads.iter().find(|t| t.id == *block).map_or(0, |t| t.findings.len());
@@ -764,9 +791,15 @@ impl AssistantPanel {
                     walk.history_index = walk.history.len().checked_sub(1);
                     window.focus(&this.focus, cx); cx.notify();
                 })).test_support()))
-            .when(overview && self.planner().is_some() && self.pending.is_none() && walk.background.is_empty() && !walk.loading, |d| {
+            .when(overview && self.planner().is_some(), |d| {
+                // Keep Prepare all under the pointer when the first background turn finishes.
+                let busy = self.pending.is_some() || !walk.background.is_empty() || walk.loading;
                 d.child(icon_button("walkthrough-regenerate", "refresh-cw", "Regenerate walkthrough", cx)
-                    .on_click(cx.listener(|this, _, _, cx| { this.walk.as_mut().unwrap().confirm_regenerate = true; cx.notify(); })).test_support())
+                    .when(busy, |d| d.opacity(0.4).cursor_default())
+                    .when(!busy, |d| d.on_click(cx.listener(|this, _, _, cx| {
+                        this.walk.as_mut().unwrap().confirm_regenerate = true;
+                        cx.notify();
+                    }))).test_support())
             });
         div().flex().flex_wrap().items_center().justify_end().gap(u(6.)).w_full()
             .child(header)
@@ -817,6 +850,7 @@ impl AssistantPanel {
                         .on_click(cx.listener(move |_, _, _, cx| { settings::set(cx, &key, seen); cx.notify(); })).test_support())
                 })
                 .child(div().id("block-description").max_h(u(160.)).overflow_y_scroll()
+                    .when_some(self.block_thread(*index).and_then(assessment_label), |d, text| d.child(div().text_size(u(12.)).text_color(p.accent).child(text)))
                     .child(crate::markdown::markdown("block-scope", &block.description, false, opts)))
                 .child(div().flex().items_center().gap(u(6.)).text_size(u(12.))
                     .child(div().text_color(p.fg_muted).child(format!("{} / {}", current + 1, locations.len())))
@@ -912,7 +946,7 @@ impl AssistantPanel {
                         .test_support().into_any_element())
                 }).collect()
             })).w_full().h(u((44 * plan.excluded.len().min(2)) as f32))))
-            .when(reviewed + skipped == count, |d| {
+            .when(reviewed + skipped == count && walk.checking.is_empty() && self.planner().unwrap().reload_scope.is_none(), |d| {
                 let session = self.session.upgrade();
                 let drafts = session.iter().flat_map(|s| &s.read(cx).drafts);
                 let pending = drafts.clone().filter(|d| d.draft.status == DraftStatus::Suggested || d.draft.change.is_some()).count();
@@ -980,7 +1014,8 @@ impl AssistantPanel {
         let block = &plan.blocks[i];
         let id = &self.planner().unwrap().block_ids[i];
         let thread = self.block_thread(i);
-        let (mark, state) = if walk.changed.contains(id) { ("↻", "Changed") }
+        let (mark, state) = if walk.changed.contains(id) { ("↻", "Review again") }
+            else if walk.checking.contains(id) { ("…", "Check pending") }
             else if walk.reviewed.contains(id) { ("✓", "Reviewed") }
             else if walk.skipped.contains(id) { ("–", "Skipped") }
             else if walk.opened.contains(id) { ("◐", "In progress") }
@@ -1003,7 +1038,7 @@ impl AssistantPanel {
                 .child(div().text_color(p.accent).child(mark))
                 .child(div().flex_1().min_w(px(0.)).text_ellipsis().font_weight(FontWeight::SEMIBOLD).child(format!("{}. {}", i + 1, preview(&block.title))))
                 .child(div().flex_shrink_0().text_size(u(11.)).text_color(p.fg_muted).child(format!("{status} · {files} {unit}"))))
-            .child(div().text_size(u(12.)).text_color(p.fg_muted).text_ellipsis().child(preview(&block.description)))
+            .child(div().text_size(u(12.)).text_color(p.fg_muted).text_ellipsis().child(thread.and_then(assessment_label).unwrap_or_else(|| preview(&block.description))))
             .test_support().into_any_element()
     }
 }

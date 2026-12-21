@@ -415,12 +415,16 @@ impl DiffViewer {
             return;
         }
         let Some(file) = file else { return };
+        let thread = shown.draft.thread_id.clone();
         self.remember(cx);
         self.file_view = None;
         if matches!(self.segment(file).mode, super::Mode::Collapsed | super::Mode::Hidden) {
             self.change_layout(cx, |this, _| this.temporary = Some(this.view.summary.files[file].path.clone()));
         }
-        let key = format!("draft:{id}");
+        let key = if let Some(thread) = thread {
+            self.show_threads(std::slice::from_ref(&thread), cx);
+            format!("thread:{thread}")
+        } else { format!("draft:{id}") };
         let Some(index) = self.built.items.iter().position(|item| {
             matches!(item, super::Item::Insert(i) if self.built.inserts[*i as usize].key == key)
         }) else { return };
@@ -1107,20 +1111,13 @@ impl AssistantPanel {
         let revision = &new.snapshot.heads[index];
         let key = format!("walkthrough.{}.later", planner.id);
         if settings::get::<String>(cx, &key).as_ref() == Some(revision) { return None; }
-        let mut reasons = Vec::new();
-        for thread in &self.threads {
-            if thread.id != planner.id && !planner.block_ids.contains(&thread.id) { continue; }
-            if let Some(advice) = thread.reload.as_ref().filter(|a| &a.revision == revision) {
-                if !reasons.contains(&advice.reason) { reasons.push(advice.reason.clone()); }
-            }
-        }
-        if reasons.is_empty() { return None; }
+        if planner.walkthrough_head.as_ref() == Some(revision) { return None; }
         let url = format!("https://github.com/{}/compare/{}...{}", planner.repo, planner.walkthrough_head.as_ref()?, revision);
         let revision = revision.clone();
         let p = palette(cx).clone();
         Some(div().flex().flex_col().p(u(10.)).gap(u(6.)).bg(p.bg_elevated).border_b_1().border_color(p.border)
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("New commits affect this review"))
-            .child(div().id("reload-reasons").max_h(u(84.)).overflow_y_scroll().text_size(u(12.)).child(reasons.join("\n")))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("New commits available"))
+            .child(div().text_size(u(12.)).child("Load the latest version to check which blocks need another look."))
             .child(div().flex().flex_wrap().gap(u(6.))
                 .child(button("Load latest", true, cx).id("walkthrough-load").on_click(cx.listener(move |_, _, _, cx| {
                     session.update(cx, |s, cx| s.load_newer(cx));
@@ -1186,6 +1183,8 @@ impl AssistantPanel {
                     _ if draft.is_none() => ("Closed", p.fg_muted),
                     CommentAction::Suggest if draft.is_some_and(|d| d.draft.is_pending()) => ("Accepted", p.add_fg),
                     CommentAction::Suggest => ("Suggested", p.accent),
+                    CommentAction::SuggestResolve if draft.is_some_and(|d| !d.draft.is_pending()) => ("Suggest resolve", p.accent),
+                    CommentAction::Resolve | CommentAction::SuggestResolve => ("Resolves on submit", p.add_fg),
                     CommentAction::Propose if draft.and_then(|d| d.draft.change.as_ref()).is_some_and(|change| Some(&change.id) == c.target.as_ref()) => ("Proposed", p.accent),
                     CommentAction::Propose => ("Closed", p.fg_muted),
                     CommentAction::Add => ("Draft added", p.add_fg),
@@ -1365,6 +1364,10 @@ fn comments_note(comments: &[CommentOutcome]) -> String {
     let suggested = count(CommentAction::Suggest);
     if suggested > 0 {
         parts.push(format!("Suggested {suggested} comment{}", if suggested == 1 { "" } else { "s" }));
+    }
+    for (action, label) in [(CommentAction::Resolve, "to resolve on submit"), (CommentAction::SuggestResolve, "suggested for resolution")] {
+        let n = count(action);
+        if n > 0 { parts.push(format!("{n} thread{} {label}", if n == 1 { "" } else { "s" })); }
     }
     let failed = comments.iter().filter(|c| c.error.is_some()).count();
     if failed > 0 {

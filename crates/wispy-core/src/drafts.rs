@@ -115,6 +115,9 @@ impl Draft {
     }
 
     pub(crate) fn same_comment(&self, other: &Self) -> bool {
+        if self.kind == DraftKind::Resolve {
+            return self.repo == other.repo && self.pr == other.pr && self.kind == other.kind && self.thread_id == other.thread_id;
+        }
         self.repo == other.repo && self.pr == other.pr && self.kind == other.kind && self.path == other.path
             && self.side == other.side && self.line == other.line && self.start_line == other.start_line
             && self.as_file == other.as_file && (self.line.is_none() || self.commit == other.commit) && self.body == other.body

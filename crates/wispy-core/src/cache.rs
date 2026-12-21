@@ -5,7 +5,7 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::assistant::AgentMessage;
-use crate::drafts::{Draft, DraftAction, DraftStatus};
+use crate::drafts::{Draft, DraftAction, DraftKind, DraftStatus};
 use crate::error::{Error, Result};
 use crate::github::ReviewThread;
 use crate::highlight::Seg;
@@ -183,8 +183,12 @@ impl Cache {
 
     /// The stack `pr` was last seen in, with `focus` pointing at `pr`.
     pub fn stack(&self, pr: &PrRef) -> Result<Option<StackSnapshot>> {
-        let data: Option<String> = self
-            .reader()?
+        let conn = self.reader()?;
+        Self::read_stack(&conn, pr)
+    }
+
+    fn read_stack(conn: &Connection, pr: &PrRef) -> Result<Option<StackSnapshot>> {
+        let data: Option<String> = conn
             .query_row("SELECT data FROM stack_snapshots WHERE pr = ?1", [pr.to_string()], |row| row.get(0))
             .optional()?;
         let Some(mut snapshot) = data.map(|d| serde_json::from_str::<StackSnapshot>(&d).map_err(Error::codec)).transpose()? else {
@@ -250,15 +254,35 @@ impl Cache {
     }
 
     /// Reserve the writer before checking: two simultaneous submissions share one ID and owner.
-    pub(crate) fn add_agent_comment(&self, draft: Draft) -> Result<(Draft, bool)> {
+    pub(crate) fn add_unique_draft(&self, draft: Draft, seen: Option<&ReviewThread>) -> Result<(Draft, bool)> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(thread) = seen {
+            Self::check_resolution(&tx, &draft, Some(thread))?;
+        }
         if let Some(existing) = Self::duplicate(&tx, &draft)? {
             return Ok((existing, false));
         }
         Self::write_draft(&tx, &draft)?;
         tx.commit()?;
         Ok((draft, true))
+    }
+
+    fn check_resolution(conn: &Connection, draft: &Draft, seen: Option<&ReviewThread>) -> Result<()> {
+        let pr = PrRef::parse(&format!("{}#{}", draft.repo, draft.pr))?;
+        if Self::read_stack(conn, &pr)?.is_none_or(|s| s.heads[s.stack.focus] != draft.commit) {
+            return Err(Error::Assistant("review revision changed; reload before resolving".into()));
+        }
+        let threads = Self::read_threads(conn, &draft.repo, draft.pr)?.unwrap_or_default();
+        let thread = threads.iter().find(|t| Some(&t.id) == draft.thread_id.as_ref())
+            .ok_or_else(|| Error::Assistant("review thread no longer available".into()))?;
+        if thread.resolved {
+            return Err(Error::Assistant("thread already resolved".into()));
+        }
+        if seen.is_some_and(|old| old != thread) {
+            return Err(Error::Assistant("review thread changed; call list_review_threads again".into()));
+        }
+        Ok(())
     }
 
     /// Read and change a single draft under the same writer lock, including ownership checks.
@@ -268,6 +292,12 @@ impl Cache {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let data: Option<String> = tx.query_row("SELECT data FROM drafts WHERE id = ?1", [id], |row| row.get(0)).optional()?;
         let current: Option<Draft> = data.map(|d| serde_json::from_str(&d).map_err(Error::codec)).transpose()?;
+        if let Some(d) = current.as_ref().filter(|d| d.kind == DraftKind::Resolve && d.status == DraftStatus::Suggested && matches!(action, DraftAction::Update)) {
+            Self::check_resolution(&tx, d, None)?;
+            if Self::duplicate(&tx, d)?.is_some() {
+                return Err(Error::Assistant("resolution already queued".into()));
+            }
+        }
         // Roll back the feedback too if the change fails its version or ownership check.
         if let Some((recipient, feedback)) = current.as_ref().and_then(|d| d.decision(action)) {
             tx.execute("INSERT INTO proposal_decisions (recipient, feedback) VALUES (?1, ?2)", params![recipient, feedback])?;
@@ -356,8 +386,12 @@ impl Cache {
     }
 
     pub fn threads(&self, repo: &str, pr: u64) -> Result<Option<Vec<ReviewThread>>> {
-        let data: Option<String> = self
-            .reader()?
+        let conn = self.reader()?;
+        Self::read_threads(&conn, repo, pr)
+    }
+
+    fn read_threads(conn: &Connection, repo: &str, pr: u64) -> Result<Option<Vec<ReviewThread>>> {
+        let data: Option<String> = conn
             .query_row("SELECT data FROM threads WHERE repo = ?1 AND pr = ?2", params![repo, pr as i64], |row| row.get(0))
             .optional()?;
         data.map(|d| serde_json::from_str(&d).map_err(Error::codec)).transpose()

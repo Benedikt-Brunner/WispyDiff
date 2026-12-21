@@ -149,8 +149,8 @@ impl PrService {
                     if changed.contains(&t.id) { t.locations.clear(); }
                     t.walkthrough = Some(WalkthroughRole::Block { plan: plan.clone(), index });
                 }
-                t.walkthrough_head = Some(head.clone());
-                t.reload = None;
+                t.previous_head = t.walkthrough_head.replace(head.clone());
+                t.assessment = None;
                 t.revised = true;
                 t.unsent_context = None;
                 updates.push(t.clone());
@@ -173,6 +173,23 @@ pub(super) fn reload_notice(planner: &str, recipient: &str, text: String) -> Age
 // have moved, and make new scope explicit rather than guessing where it belongs.
 fn revise(plan: &mut WalkthroughPlan, ids: &mut Vec<String>, before: &DiffView, after: &DiffView) -> (Vec<String>, Vec<String>, Vec<String>) {
     let files: HashMap<_, _> = after.summary.files.iter().map(|f| (&f.path, f)).collect();
+    // A newly added file renamed between heads has no old_path in the PR diff.
+    // Match only unique content on both sides, never guess between copies.
+    let unique = |view: &DiffView| {
+        let mut blobs = HashMap::new();
+        for f in &view.summary.files {
+            if let Some(blob) = &f.new_blob {
+                blobs.entry(blob.clone()).and_modify(|path| *path = None).or_insert_with(|| Some(f.path.clone()));
+            }
+        }
+        blobs
+    };
+    let old_paths: HashSet<_> = before.summary.files.iter().map(|f| &f.path).collect();
+    let new_blobs = unique(after);
+    let renames: HashMap<_, _> = unique(before).into_iter().filter_map(|(blob, old)| {
+        let new = new_blobs.get(&blob)?.as_ref()?;
+        (!old_paths.contains(new)).then_some((old?, new))
+    }).collect();
     let paths: HashSet<_> = before.summary.files.iter().filter(|old| {
         files.get(&old.path).is_none_or(|f| old.old_blob != f.old_blob || old.new_blob != f.new_blob || old.status != f.status)
     }).map(|f| f.path.clone()).collect();
@@ -183,8 +200,13 @@ fn revise(plan: &mut WalkthroughPlan, ids: &mut Vec<String>, before: &DiffView, 
         let mut affected = false;
         let mut seen = HashSet::new();
         block.files.retain_mut(|loc| {
-            let path = loc.path().to_string();
-            if !files.contains_key(&path) { affected = true; return false; }
+            let mut path = loc.path().to_string();
+            if !files.contains_key(&path) {
+                affected = true;
+                let Some(new) = renames.get(&path) else { return false };
+                path = new.to_string();
+                *loc = WalkthroughLocation::File(path.clone());
+            }
             covered.insert(path.clone());
             if paths.contains(&path) {
                 affected = true;

@@ -143,14 +143,7 @@ fn agents_discover_stack_peers_and_queue_verified_requests_until_a_successful_tu
     origin.publish_pr(1, "s/2");
     let latest = service.fetch(Stack { prs: vec![pull_request(1, "main", "s/2", &url)], focus: 0, forks: vec![] }).unwrap();
     let revision = &latest.heads[0];
-    service.notify_walkthroughs(&single, &latest).unwrap();
-    let check = json!([["inspect_delta", {"revision":"HEAD"}], ["inspect_delta", {"revision":revision,"path":"a"}],
-        ["recommend_reload", {"revision":revision,"reason":"The migration changed"}]]);
-    let assessment = service.ask(&single, (0, 0), Some(&block.id), None, &[], &format!("tools:{check}"), |_| {}).unwrap();
-    let text = &assessment.messages.last().unwrap().text;
-    assert!(text.contains("error:") && text.contains("+new logic") && !text.contains("+extra"), "{text}");
-    assert_eq!(assessment.reload.unwrap().revision, *revision);
-    assert_eq!(assessment.walkthrough_head.as_ref(), Some(&single.heads[0]));
+    let prior = service.assistant_threads(&single).unwrap().into_iter().find(|t| t.id == block.id).unwrap();
     service.advance_walkthroughs(&single, &latest).unwrap();
     let updated = service.assistant_threads(&latest).unwrap();
     let revised = updated.iter().find(|t| t.id == planner.id).unwrap();
@@ -159,8 +152,9 @@ fn agents_discover_stack_peers_and_queue_verified_requests_until_a_successful_tu
     assert_eq!(revised.plan.as_ref().unwrap().blocks.len(), 2);
     let retained = updated.iter().find(|t| t.id == block.id).unwrap();
     assert_eq!(retained.walkthrough_head.as_ref(), Some(revision));
-    assert_eq!(retained.messages.len(), assessment.messages.len());
-    assert!(retained.reload.is_none());
+    assert_eq!(retained.messages, prior.messages);
+    assert!(retained.assessment.is_none());
+    assert_eq!(retained.previous_head.as_ref(), Some(&single.heads[0]));
     assert!(revised.pending_mail > 0);
     let calls = json!([
         ["replan_after_reload", {"assignments":{"a":"Migration"}, "affected":[]}],
@@ -176,7 +170,18 @@ fn agents_discover_stack_peers_and_queue_verified_requests_until_a_successful_tu
     assert_eq!(replanned.changed_blocks, [block.id.clone()]);
     assert_eq!(replanned.plan.as_ref().unwrap().blocks[0].files[1].path(), "c");
     assert_eq!(replanned.pending_mail, 0);
-    let checked = service.follow_up_mail(&latest, (0, 0), &block.id, |_| {}).unwrap();
+    let check = json!([
+        ["assess_block", {"impact":"mechanical","reason":"Unverified"}],
+        ["inspect_delta", {"path":"a"}],
+        ["assess_block", {"impact":"unknown","reason":"Uncertain"}],
+        ["assess_block", {"impact":"needs_review","reason":"The migration changed"}],
+        ["assess_block", {"impact":"no_impact","reason":"Duplicate"}]
+    ]);
+    let checked = service.ask(&latest, (0, 0), Some(&block.id), None, &[], &format!("tools:{check}"), |_| {}).unwrap();
+    let text = &checked.messages.last().unwrap().text;
+    assert_eq!(text.matches(": error:").count(), 3, "{text}");
+    assert!(text.contains("+new logic") && !text.contains("+extra"), "{text}");
+    assert_eq!(checked.assessment.as_ref().unwrap().impact, wispy_core::assistant::Impact::NeedsReview);
     assert_eq!(checked.messages.len(), retained.messages.len() + 2);
     assert_eq!(checked.walkthrough, Some(WalkthroughRole::Block { plan: replanned.plan.unwrap(), index: 0 }));
     service.follow_up_mail(&latest, (0, 0), &block.id, |_| panic!("duplicate reassessment")).unwrap();
@@ -189,4 +194,17 @@ fn agents_discover_stack_peers_and_queue_verified_requests_until_a_successful_tu
     assert_eq!(fresh.findings, retained.findings);
     assert_eq!(fresh.messages.len(), failed.messages.len() + 2);
     assert!(!fresh.messages.last().unwrap().error);
+
+    // A file added by the PR and then renamed has no rename metadata in the net diff.
+    origin.git(&["mv", "b", "renamed"]);
+    origin.commit("rename only");
+    origin.publish_pr(1, "s/2");
+    let renamed = service.fetch(latest.stack.clone()).unwrap();
+    service.advance_walkthroughs(&latest, &renamed).unwrap();
+    let threads = service.assistant_threads(&renamed).unwrap();
+    let updated = threads.iter().find(|t| t.id == planner.id).unwrap();
+    assert_eq!(updated.block_ids, revised.block_ids);
+    assert_eq!(updated.changed_blocks, [revised.block_ids[1].clone()]);
+    assert_eq!(updated.plan.as_ref().unwrap().blocks[1].files[0].path(), "renamed");
+    assert!(threads.iter().find(|t| t.id == block.id).unwrap().assessment.is_none());
 }

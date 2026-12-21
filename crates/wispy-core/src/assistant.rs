@@ -513,6 +513,9 @@ pub fn first_prompt(context: &Context, lines: &[Selection], question: &str) -> S
          and questions for the author, use `suggest_draft_comment` for the reviewer to accept or dismiss. Investigate \
          the reviewer's questions; they aren't consent to comment. Put each comment on the PR where it fits best: \
          the one that introduced the code, even outside the PRs in view. Nothing reaches GitHub until the reviewer submits the review.\n\n\
+         Use `list_review_threads` to check existing GitHub feedback relevant to your review. Read the replies and verify the current code. \
+         If the entire concern is fixed, queue `resolve_thread`. If it looks fixed but you can't confirm it, use `suggest_resolution` \
+         with one sentence explaining what remains uncertain. Leave unaddressed or partially addressed threads alone. An outdated anchor alone is not evidence of a fix.\n\n\
          When the code can settle a question, settle it yourself before you answer, whatever you were asked (a \
          walkthrough and an explanation too, not only a review): read the function, trace where a value or mode \
          is decided, look at the other PRs. Don't hand the reviewer \"points worth checking\", \"worth confirming \
@@ -764,6 +767,8 @@ pub enum CommentAction {
     #[default]
     Add,
     Suggest,
+    Resolve,
+    SuggestResolve,
     Propose,
     Edit,
     Delete,
@@ -935,7 +940,9 @@ pub struct Thread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walkthrough_head: Option<String>,
     #[serde(default)]
-    pub reload: Option<ReloadAdvice>,
+    pub previous_head: Option<String>,
+    #[serde(default)]
+    pub assessment: Option<BlockAssessment>,
     #[serde(default)]
     pub revised: bool,
     #[serde(default)]
@@ -985,9 +992,18 @@ pub struct Thread {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ReloadAdvice {
-    pub revision: String,
+pub struct BlockAssessment {
+    pub impact: Impact,
     pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Impact {
+    FeedbackApplied,
+    Mechanical,
+    NoImpact,
+    NeedsReview,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -469,6 +469,44 @@ async fn suggested_comment_opens_its_diff_card_and_only_acceptance_creates_a_dra
     ui.close(cx).await;
 }
 
+#[gpui_kit::test]
+async fn resolution_suggestion_opens_the_thread_and_folds_only_after_acceptance(cx: &mut TestAppContext) {
+    let f = Fixture::new();
+    let ui = Ui::mount(cx, &f);
+    ui.open(cx, 2).await;
+    let diff = ui.diff(cx);
+    ui.wait(cx, "GitHub discussion", |cx| ui.session.read(cx).threads.iter().any(|p| !p.threads.is_empty())).await;
+    let id = ui.session.read_with(cx, |s, _| s.threads.iter().flat_map(|p| &p.threads).next().unwrap().id.clone());
+    open(&ui, cx).await;
+    let calls = serde_json::json!([["list_review_threads", {}], ["suggest_resolution", {"thread_id":id, "reason":"The new threshold lacks a boundary test."}]]);
+    let chat = ask(&ui, cx, &format!("tools:{calls}")).await;
+    let comment = &chat.messages.last().unwrap().comments[0];
+    assert_eq!(comment.error, None);
+    let draft = comment.draft.as_ref().unwrap();
+    ui.wait(cx, "suggestion only", |cx| ui.session.read(cx).drafts.iter().any(|d| d.draft.id == *draft && !d.draft.is_pending())).await;
+    let link = format!("comment-ref-{}-1-0", chat.id);
+    click_element(&ui, cx, &link);
+    ui.frame(cx);
+    click_element(&ui, cx, &format!("accept-{draft}"));
+    ui.wait(cx, "folded behind a settled marker", |cx| {
+        diff.read(cx).marks.values().any(|m| m.settled && m.threads.iter().any(|t| t.id == id))
+    }).await;
+    assert!(ui.session.read_with(cx, |s, _| s.drafts.iter().any(|d| d.draft.id == *draft && d.draft.is_pending())));
+    click_element(&ui, cx, &link);
+    ui.frame(cx);
+    click_element(&ui, cx, &format!("unresolve-{id}"));
+    ui.wait(cx, "resolution undone", |cx| ui.session.read(cx).drafts.is_empty()).await;
+    let assistant = panel(&ui, cx);
+    cx.update_window(ui.window, |_, w, cx| assistant.update(cx, |p, cx| p.focus_question(w, cx))).unwrap();
+    let calls = serde_json::json!([["list_review_threads", {}], ["resolve_thread", {"thread_id":id}]]);
+    let chat = ask(&ui, cx, &format!("tools:{calls}")).await;
+    assert_eq!(chat.messages.last().unwrap().comments[0].error, None);
+    ui.wait(cx, "direct resolution folds immediately", |cx| {
+        diff.read(cx).marks.values().any(|m| m.settled && m.threads.iter().any(|t| t.id == id))
+    }).await;
+    ui.close(cx).await;
+}
+
 // e2e: shows a new conversation from its start after scrolling down a long one
 #[gpui_kit::test]
 async fn new_conversation_starts_at_top_after_long_answer(cx: &mut TestAppContext) {

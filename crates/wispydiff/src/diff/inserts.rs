@@ -535,6 +535,7 @@ impl DiffViewer {
         let pending: Vec<ShownDraft> = s.drafts.iter().filter(|d| d.draft.thread_id.as_deref() == Some(thread.id.as_str())).cloned().collect();
         let replies: Vec<ShownDraft> = pending.iter().filter(|d| d.draft.kind == DraftKind::Reply).cloned().collect();
         let resolving = pending.iter().find(|d| d.draft.kind == DraftKind::Resolve).cloned();
+        let proposal = resolving.as_ref().filter(|r| r.draft.status == DraftStatus::Suggested);
         let number = self.prs[pr_index].number;
         let where_ = if thread.file_level {
             "file".to_string()
@@ -586,13 +587,13 @@ impl DiffViewer {
                     .child(button("Reply", false, cx).id(SharedString::from(format!("reply-{id}"))).on_click(cx.listener(move |this, _, window, cx| {
                         this.open_reply(reply_id.clone(), pr_index, path.clone(), reply_to, window, cx)
                     })))
-                    .when(!thread.resolved, |d| match resolving {
+                    .when(!thread.resolved && proposal.is_none(), |d| match &resolving {
                         Some(r) => {
                             let draft_id = r.draft.id.clone();
                             d.child(
                                 button("Resolves on submit · undo", false, cx)
                                     .id(SharedString::from(format!("unresolve-{id}")))
-                                    .on_click(cx.listener(move |this, _, _, cx| this.delete_draft(draft_id.clone(), cx))),
+                                    .on_click(cx.listener(move |this, _, _, cx| this.delete_draft(draft_id.clone(), cx))).test_support(),
                             )
                         }
                         None => d.child(button("Resolve", false, cx).id(SharedString::from(format!("resolve-{id}"))).on_click(cx.listener(
@@ -645,6 +646,19 @@ impl DiffViewer {
             )
             .children(comments)
             .children(replies_el)
+            .when_some(proposal, |d, shown| {
+                let draft = &shown.draft;
+                let accept = draft.id.clone();
+                let dismiss = draft.id.clone();
+                d.child(div().flex().flex_col().gap(u(6.)).pl(u(10.)).border_l_2().border_color(p.accent)
+                    .child(div().text_color(p.accent).child("Suggested resolution"))
+                    .child(draft.body.clone())
+                    .child(div().flex().gap(u(8.))
+                        .when(!thread.resolved, |d| d.child(button("Resolve on submit", true, cx).id(SharedString::from(format!("accept-{accept}")))
+                            .on_click(cx.listener(move |this, _, _, cx| this.edit_draft(accept.clone(), String::new(), cx))).test_support()))
+                        .child(button("Dismiss", false, cx).id(SharedString::from(format!("dismiss-{dismiss}")))
+                            .on_click(cx.listener(move |this, _, _, cx| this.delete_draft(dismiss.clone(), cx))).test_support())))
+            })
             .child(actions)
             .into_any_element()
     }

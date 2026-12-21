@@ -372,7 +372,7 @@ async fn prepare_all_keeps_overview_and_leaves_the_regular_assistant_free(cx: &m
 }
 
 #[gpui_kit::test]
-async fn new_commits_reach_planner_and_block_without_reloading_the_diff(cx: &mut TestAppContext) {
+async fn only_significant_changes_reopen_reviewed_blocks_after_reload(cx: &mut TestAppContext) {
     let f = Fixture::new();
     let ui = Ui::mount(cx, &f);
     ui.open(cx, 5).await;
@@ -380,35 +380,22 @@ async fn new_commits_reach_planner_and_block_without_reloading_the_diff(cx: &mut
     ui.focus_diff(cx);
     ui.keys(cx, "shift-w");
     click_element(&ui, cx, "walkthrough-block-0").await;
+    click_element(&ui, cx, "walkthrough-stay").await;
     click_element(&ui, cx, "walkthrough-overview").await;
     let panel = ui.session.read_with(cx, |s, _| s.walkthrough.current().unwrap());
     ui.wait(cx, "both agents ready", |cx| panel.read(cx).threads.len() == 2).await;
     let active = panel.read_with(cx, |p, _| p.active.clone());
-    click_element(&ui, cx, "walkthrough-pause").await;
     f.push("docs/NOTES.md", "New review scope\n");
     ui.refresh(cx).await;
-    ui.wait(cx, "revision queued for both agents", |cx| {
-        let threads = &panel.read(cx).threads;
-        threads.iter().all(|t| t.pending_mail > 0 && t.agent_messages.len() == 1 && t.agent_messages[0].text.contains("docs/NOTES.md"))
-    }).await;
-    assert!(panel.read_with(cx, |p, _| p.threads.iter().all(|t| t.messages.len() == 2)));
-    click_element(&ui, cx, "walkthrough-pause").await;
-    ui.wait(cx, "both agents answered automatically", |cx| {
-        panel.read(cx).threads.iter().all(|t| t.pending_mail == 0 && t.messages.len() == 4
-            && t.messages[2].role == "system" && !t.messages[3].error)
-    }).await;
-    ui.refresh(cx).await;
-    assert!(panel.read_with(cx, |p, _| p.threads.iter().all(|t| t.messages.len() == 4 && t.agent_messages.len() == 1)));
+    assert!(panel.read_with(cx, |p, _| p.threads.iter().all(|t| t.messages.len() == 2 && t.pending_mail == 0)));
     assert_eq!(panel.read_with(cx, |p, _| p.active.clone()), active);
     assert_eq!(ui.paths(cx), before);
-    assert!(panel.read_with(cx, |p, _| p.threads.iter().all(|t| t.reload.is_some())));
-    assert!(f.log().iter().any(|e| e["tool"] == "inspect_delta" && e["result"].as_str().unwrap().contains("+New review scope")));
     click_element(&ui, cx, "walkthrough-load").await;
     ui.wait(cx, "reviewer loaded the new revision", |cx| ui.session.read(cx).newer.is_none()).await;
     ui.wait(cx, "planner and indirectly affected block reassessed", |cx| {
         ui.session.read(cx).walkthrough.current().is_some_and(|p| {
             let threads = &p.read(cx).threads;
-            threads.len() == 2 && threads.iter().all(|t| t.messages.len() == 6 && !t.messages[5].error && t.pending_mail == 0)
+            threads.len() == 2 && threads.iter().all(|t| t.messages.len() == 4 && !t.messages[3].error && t.pending_mail == 0)
         })
     }).await;
     let updated = ui.session.read_with(cx, |s, _| s.walkthrough.current().unwrap());
@@ -417,6 +404,28 @@ async fn new_commits_reach_planner_and_block_without_reloading_the_diff(cx: &mut
         && t.plan.as_ref().is_some_and(|plan| plan.blocks[1].files[0].path() == "docs/NOTES.md"))));
     assert_eq!(f.log().iter().filter(|e| e["tool"] == "replan_after_reload").count(), 1);
     assert!(f.log().iter().any(|e| e["tool"] == "list_findings"));
+    assert!(f.log().iter().any(|e| e["tool"] == "inspect_delta" && e["result"].as_str().unwrap().contains("+New review scope")));
+    use wispy_core::assistant::Impact;
+    let key = format!("walkthrough.{}.reviewed", active.unwrap());
+    let reviewed = |cx: &mut TestAppContext| cx.update(|cx| wispydiff::settings::get::<Vec<String>>(cx, &key).unwrap());
+    assert_eq!(reviewed(cx).len(), 1);
+    for (change, impact, count) in [
+        ("Requested fix", Impact::FeedbackApplied, 1),
+        ("Renamed variable", Impact::Mechanical, 1),
+        ("New behavior", Impact::NeedsReview, 0),
+        ("Renamed variable again", Impact::Mechanical, 0),
+    ] {
+        f.push(&before[0], &format!("{change}\n"));
+        ui.refresh(cx).await;
+        click_element(&ui, cx, "walkthrough-load").await;
+        ui.wait(cx, "block assessment", |cx| {
+            let s = ui.session.read(cx);
+            s.newer.is_none() && s.walkthrough.current().is_some_and(|p| p.read(cx).threads.iter().any(|t| {
+                t.assessment.as_ref().is_some_and(|a| a.impact == impact)
+            }))
+        }).await;
+        assert_eq!(reviewed(cx).len(), count, "{change}");
+    }
     click_element(&ui, cx, "walkthrough-block-1").await;
     ui.close(cx).await;
 }

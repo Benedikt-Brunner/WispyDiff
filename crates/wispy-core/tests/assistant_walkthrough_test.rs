@@ -117,23 +117,6 @@ fn planner_covers_the_full_range_and_blocks_review_the_saved_plan() {
     assert_eq!(applied.block_ids[0], block.id);
     assert!(service.decide_plan_change(&planner.id, &change.id, true).is_err());
 
-    origin.write("new.php", "revision\n").commit("revise");
-    origin.publish_pr(2, "s/2");
-    let latest = service.fetch(snapshot.stack.clone()).unwrap();
-    for _ in 0..2 {
-        service.notify_walkthroughs(&snapshot, &latest).unwrap();
-    }
-    for thread in service.assistant_threads(&snapshot).unwrap() {
-        if thread.walkthrough.is_none() {
-            assert!(thread.agent_messages.is_empty());
-        } else {
-            assert_eq!(thread.agent_messages.len(), 1);
-            let notice = &thread.agent_messages[0].text;
-            assert!(notice.contains(&latest.heads[1]) && notice.contains("new.php"));
-            assert_eq!(thread.walkthrough_head.as_ref(), Some(&snapshot.heads[1]));
-        }
-    }
-
     // A relayed instruction is valid only for the planner that received it, and only once.
     let instruction = service.ask(&snapshot, (0, 1), Some(&block.id), None, &[], "Put replacement first again.", |_| {}).unwrap();
     let original = format!("{}:{}", block.id, instruction.messages.len() - 1);

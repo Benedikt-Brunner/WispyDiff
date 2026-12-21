@@ -112,7 +112,7 @@ Diffs, highlighting and symbol indexes are **precomputed per SHA in Rust**, cach
 
 The reviewer starts a guided review of the selected net diff, chooses which parts to read and decides what to send. The following changes to comments and agent communication apply to the **regular Assistant too**, superseding its full chat cards and draft editing rules above. Neither feature requires an active walkthrough.
 
-**Current implementation:** Plans persist across explicit reloads. Changed files lose stale line stops. The planner can assign new paths to existing blocks and flag indirect effects. Remaining paths stay in New files. Affected agents reassess findings after the planner finishes. The planner must fix missing coverage before publishing a plan. Regeneration archives discussions and retires open proposals. Walkthrough agents share evidence and inspect incoming revisions without switching the checkout. A regular Assistant chat can wake when selected for the same range. Other chats keep their mail queued. Both panels support draft suggestions and protected edits. The optional submit summary uses open finding titles linked to that PR's planned drafts. See README for model defaults and local review instructions.
+**Current implementation:** Plans persist across explicit reloads. Changed files lose stale line stops. The planner can assign new paths to existing blocks and flag indirect effects. Remaining paths stay in New files. Affected agents reassess findings after the planner finishes. The planner must fix missing coverage before publishing a plan. Regeneration archives discussions and retires open proposals. A regular Assistant chat can wake when selected for the same range. Other chats keep their mail queued. Both panels support draft suggestions, thread resolutions and protected edits. The optional submit summary uses open finding titles linked to that PR's planned drafts. See README for model defaults and local review instructions.
 
 ### Start and resume
 
@@ -141,7 +141,8 @@ The reviewer starts a guided review of the selected net diff, chooses which part
 | Ready | Prepared in the background, not yet opened |
 | In progress | Opened for review, with no decision yet |
 | Reviewed / Skipped | Explicit reviewer decisions, counted separately |
-| Changed | Previously reviewed content needs another look after reload |
+| Check pending | An affected block awaits assessment. Keep its decision but hold the completion summary. |
+| Review again | The loaded changes warrant another look. |
 
 - **Mark reviewed** stays on the block. **Mark reviewed & next** wraps forward to the next undecided block, skipping reviewed and skipped blocks. Reopening a discussion preserves decisions. A new finding alone adds **New finding since review** until acknowledged, without clearing Reviewed. Busy, interrupted and error indicators are independent of review decisions.
 - **Mark covered files as viewed** is opt-in and remembered. Mark a file only when every covering block is reviewed (skipped does not count), using existing viewed-mark safeguards. File marks never complete blocks.
@@ -167,7 +168,8 @@ Use the existing turn-scoped Wispy MCP server for both CLIs. Bind caller, stack,
 | `set_locations` | Publish the block's ordered, validated diff stops without scrolling. |
 | `list_findings`, `update_finding` | Read shared findings, attach evidence and record changed assessments, including attention on a reviewed block. Draft mutations still go through draft tools. |
 | `suggest_draft_comment`, `propose_draft_change` | Return a local proposal reference for a new comment or a proposed edit/removal of a specific draft version. |
-| `inspect_delta`, `recommend_reload` | Inspect a pending revision without switching the checkout; attach a reason to the shared reload decision for that revision. |
+| `list_review_threads`, `resolve_thread`, `suggest_resolution` | Both panels can queue a fully addressed GitHub thread for resolution on submit. Fold it immediately, with a gutter shortcut to reopen and undo. If likely addressed but uncertain, show the reason in one sentence with **Resolve on submit / Dismiss**. Leave unaddressed threads alone. |
+| `inspect_delta`, `assess_block` | Compare the previous head to the loaded head. Record one assessment per affected block with a short reason. |
 | `replan_after_reload` | Once per loaded revision, the planner may assign new paths from the unstarted New files block to existing blocks and identify indirect effects. Existing assignments still require the usual approval for regrouping. |
 
 - WispyDiff checks that a delegated request references a real reviewer message in the originating conversation and passes the original text along. The recipient checks the requested action against that text. A flag alone grants no authority. Missing, ambiguous or broader instructions require a proposal. A direct “move this migration to block 1” needs no second confirmation; “might these belong together?” does.
@@ -176,11 +178,11 @@ Use the existing turn-scoped Wispy MCP server for both CLIs. Bind caller, stack,
 - Separate global planner and block agent/model/effort defaults inherit Assistant settings initially. Keep the CLI per session and allow model and effort changes. Shared conversation and comment language preferences override automatic language selection. Load optional local Markdown instructions (including a skill file) directly for either CLI and allow repository guidance via `.wispy.toml`. Role and app rules take precedence over conflicting skill workflow. Keep the existing read-only checkout and tool boundaries.
 - Isolate errors to the affected session with Retry and existing sign-in recovery. If resume fails, offer a fresh session with discussion and findings restored. Other work and successful draft operations survive.
 
-### Agents assess new commits before the reviewer reloads
+### Agents assess blocks after loading new commits
 
-1. On detecting a new revision, notify the planner and every started block once, including commit and changed-file information. Queue context for unstarted blocks. Agents inspect the delta for indirect effects too. Refresh also sends new GitHub review comments to relevant agents without requiring a code reload.
-2. Keep the loaded diff and agent checkouts fixed. Combine recommendations for the same revision into one decision with reasons and **Load latest / Later / View changes**. If no impact is found, show the planner's assessment quietly beside the existing refresh affordance. No agent can reload on the reviewer's behalf.
-3. **Load latest** uses normal draft remapping and invalidates old turns' writes. Mark the plan stale. Update it immediately if visible, otherwise on next open, keeping the old plan readable. Compare against the prior plan, retain unaffected progress and conversations, flag affected reviewed blocks as Changed and add new scope. Distinguish revision updates from discretionary regrouping, which still needs consent.
+1. Offer **Load latest / Later / View changes** immediately without starting agents. Refresh still sends new GitHub comments to relevant agents independently.
+2. **Load latest** remaps drafts and invalidates old turns' writes. Preserve discussions and unaffected decisions. The planner checks indirect effects and assigns new files. Discretionary regrouping still needs consent.
+3. Affected blocks compare the patch against prior feedback and explain the impact. Preserve reviewed and skipped decisions for mechanical changes, feedback-only fixes and unrelated edits. Reopen for significant changes or insufficient evidence. Never mark an undecided block reviewed or erase outstanding review work with a later cosmetic change.
 4. Reassess affected findings. Withdraw obsolete pending proposals and eligible automatic drafts with an explanation. Flag protected drafts and propose removal. Never silently discard a reviewer decision.
 
 ## Testing

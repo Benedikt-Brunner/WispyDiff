@@ -381,12 +381,6 @@ impl Backend {
                 return Ok(Refreshed::Same(snapshot.stack.prs));
             }
             let (snapshot, view) = backend.load_focus(&service, Arc::new(snapshot)).await?;
-            if let Some(loaded) = backend.stack(&known_stack_id) {
-                let latest = snapshot.clone();
-                if let Err(error) = backend.blocking(move || service.notify_walkthroughs(&loaded, &latest)).await {
-                    eprintln!("Could not notify walkthroughs: {error}");
-                }
-            }
             Ok(Refreshed::Moved(Box::new(backend.open_stack(snapshot, view, false))))
         });
         async move { task.await.map_err(|e| e.to_string())? }
