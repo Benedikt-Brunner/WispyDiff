@@ -224,15 +224,21 @@ impl Cache {
         data.map(|d| serde_json::from_str(&d).map_err(Error::codec)).transpose()
     }
 
-    /// Drafts of the given PRs of `repo`, oldest first.
+    /// Drafts of the given PRs of `repo`, oldest first. A draft this build can't read (one a
+    /// newer build saved in the same data dir, with a status it doesn't know) is left out and
+    /// kept in the cache, so it can't take the inbox or the PR's other drafts down with it.
     pub fn drafts(&self, repo: &str, prs: &[u64]) -> Result<Vec<Draft>> {
         let conn = self.reader()?;
-        let mut statement = conn.prepare("SELECT data FROM drafts WHERE repo = ?1 AND pr = ?2")?;
+        let mut statement = conn.prepare("SELECT id, data FROM drafts WHERE repo = ?1 AND pr = ?2")?;
         let mut drafts = Vec::new();
         for pr in prs {
-            let rows = statement.query_map(params![repo, *pr as i64], |row| row.get::<_, String>(0))?;
-            for data in rows {
-                drafts.push(serde_json::from_str::<Draft>(&data?).map_err(Error::codec)?);
+            let rows = statement.query_map(params![repo, *pr as i64], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, data) = row?;
+                match serde_json::from_str::<Draft>(&data) {
+                    Ok(draft) => drafts.push(draft),
+                    Err(err) => eprintln!("skipping draft {id} of {repo}#{pr}: {err}"),
+                }
             }
         }
         drafts.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
