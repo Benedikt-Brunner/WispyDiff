@@ -54,6 +54,31 @@ its `/usr/bin/wispydiff` and launcher entry take precedence over the auto-update
 WispyDiff keeps its own blobless clones under `~/Library/Application Support/WispyDiff` (macOS)
 or `~/.local/share/WispyDiff` (Linux) and never touches your working copies.
 
+### Reviewing with the assistant
+
+Press `a` to ask about the diff. The assistant drafts verified findings and proposes less certain
+comments. Click a chat action to see the full comment and the lines it refers to. Choose **Add draft**,
+edit the suggestion, or dismiss it. Only accepted suggestions become drafts. The assistant can
+revise its own untouched drafts. Changes to your drafts need your approval.
+
+The assistant can queue a GitHub conversation for resolution when the code fully addresses it.
+If a fix looks likely but needs confirmation, the assistant suggests resolving it and explains why.
+Nothing reaches GitHub until you submit. Other assistant conversations in the stack can exchange
+notes. A note waits for the next question and never starts a turn by itself.
+
+To share language and review criteria across both CLIs, create `review.toml` beside `cache.sqlite`
+in the data directory. All fields are optional. The Markdown path can be absolute or relative to
+that directory. Its contents go to the selected CLI when a new session starts.
+
+```toml
+conversation_language = "German"
+comment_language = "English"
+instructions = "review.md"
+```
+
+Repositories can supply `review_instructions` as a string in `.wispy.toml` on the review base.
+WispyDiff reads only inline text there. The app's approval and access rules still apply.
+
 ### Other repositories for the assistant
 
 When a question depends on code that isn't in the reviewed repository (say, the framework its

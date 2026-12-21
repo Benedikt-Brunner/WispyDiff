@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 
 mod models;
+mod guidance;
+pub(crate) use guidance::review_guidance;
 pub use models::{claude_models, codex_models, mythos, AssistantModel, ReasoningEffort};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -505,11 +507,15 @@ pub fn first_prompt(context: &Context, lines: &[Selection], question: &str) -> S
          When you mention code, write its repo-relative path and line numbers in that checkout in inline code, \
          like `src/app.ts:42` or `src/app.ts:42-50`: the reviewer clicks them to jump there in the diff.\n\n\
          The review's draft comments live in the reviewer's app, and its `wispy` tools work on them: \
-         `add_draft_comment` adds one on lines of the checkout or of any PR of the stack, `list_drafts` shows the pending drafts (the reviewer's \
-         and yours) by ref, `edit_draft` and `delete_draft` change them. When the reviewer asks you to write review \
-         comments, add each one with `add_draft_comment` instead of writing it into your answer, on the PR where it \
-         fits best: the one that introduced the code it's about, even when that's another PR of the stack than the \
-         ones in view. Nothing reaches GitHub until the reviewer submits the review.\n\n\
+         `add_draft_comment` adds one on lines of the checkout or of any PR of the stack. `list_drafts` shows pending drafts by ref. \
+         Use `edit_draft` and `delete_draft` with a reason only on your own untouched automatic drafts or pending suggestions. Use `propose_draft_change` for protected file or line drafts. For verified defects and comments the reviewer \
+         requests or agrees to, add each one with `add_draft_comment` immediately. For uncertain feedback, improvements \
+         and questions for the author, use `suggest_draft_comment` for the reviewer to accept or dismiss. Investigate \
+         the reviewer's questions; they aren't consent to comment. Put each comment on the PR where it fits best: \
+         the one that introduced the code, even outside the PRs in view. Nothing reaches GitHub until the reviewer submits the review.\n\n\
+         Use `list_review_threads` to check existing GitHub feedback relevant to your review. Read the replies and verify the current code. \
+         If the entire concern is fixed, queue `resolve_thread`. If it looks fixed but you can't confirm it, use `suggest_resolution` \
+         with one sentence explaining what remains uncertain. Leave unaddressed or partially addressed threads alone. An outdated anchor alone is not evidence of a fix.\n\n\
          When the code can settle a question, settle it yourself before you answer, whatever you were asked (a \
          walkthrough and an explanation too, not only a review): read the function, trace where a value or mode \
          is decided, look at the other PRs. Don't hand the reviewer \"points worth checking\", \"worth confirming \
@@ -678,6 +684,7 @@ pub struct ListedDraft {
     pub label: String,
     pub body: String,
     pub by_assistant: bool,
+    pub other_agent: bool,
 }
 
 /// The review's drafts by the refs a thread's assistant knows them by ("d1", ...).
@@ -701,7 +708,7 @@ pub fn draft_listing(refs: &mut Vec<DraftRef>, drafts: &[ListedDraft]) -> String
     let mut text = String::from("The review's draft comments (not posted yet), by ref:\n");
     for draft in drafts {
         let name = draft_ref(refs, &draft.id, &draft.body);
-        let author = if draft.by_assistant { "you" } else { "the reviewer" };
+        let author = if draft.by_assistant { "you" } else if draft.other_agent { "another agent" } else { "the reviewer" };
         text.push_str(&format!("\n[{name}] {} — by {author}:\n", draft.label));
         for line in draft.body.lines() {
             text.push_str(&format!("> {line}\n"));
@@ -759,6 +766,10 @@ pub fn diff_text(git: &crate::git::Git, from: &str, to: &str, paths: &[&str], li
 pub enum CommentAction {
     #[default]
     Add,
+    Suggest,
+    Resolve,
+    SuggestResolve,
+    Propose,
     Edit,
     Delete,
 }
@@ -782,6 +793,7 @@ pub struct CommentOutcome {
     /// The text added or written (not for deletes).
     #[serde(default)]
     pub body: Option<String>,
+    /// Local draft or proposal ID, unchanged on acceptance.
     pub draft: Option<String>,
     pub error: Option<String>,
 }
@@ -807,6 +819,20 @@ pub struct Message {
     pub lines: Vec<Selection>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMessage {
+    #[serde(skip)]
+    pub seq: i64,
+    pub sender: String,
+    pub recipient: String,
+    pub text: String,
+    pub intent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_text: Option<String>,
+}
+
 /// A conversation, stored locally per repo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -826,6 +852,12 @@ pub struct Thread {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anchors: Vec<ThreadAnchor>,
     pub messages: Vec<Message>,
+    /// Both directions, in send order. Hydrated from the mailbox, not written back with turns.
+    #[serde(skip)]
+    pub agent_messages: Vec<AgentMessage>,
+    /// Last undelivered mailbox sequence, or zero. Read alongside agent_messages.
+    #[serde(skip)]
+    pub pending_mail: i64,
     pub created_at: i64,
     /// The review context while no turn has succeeded yet, so asking again still sends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

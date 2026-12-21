@@ -701,7 +701,7 @@ impl WispyApp {
             header = header.child(div().flex_1());
         }
         let s = self.session.read(cx);
-        let drafts = s.drafts.len();
+        let drafts = s.drafts.iter().filter(|d| d.draft.status != wispy_core::drafts::DraftStatus::Suggested).count();
         let update = s.stack_update();
         header
             .when(showing, |d| {

@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::drafts::Draft;
+use crate::assistant::AgentMessage;
+use crate::drafts::{Draft, DraftAction, DraftKind, DraftStatus};
 use crate::error::{Error, Result};
 use crate::github::ReviewThread;
 use crate::highlight::Seg;
@@ -96,6 +97,21 @@ impl Cache {
                  repo TEXT NOT NULL,
                  data TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS agent_messages (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 sender TEXT NOT NULL,
+                 recipient TEXT NOT NULL,
+                 delivered INTEGER NOT NULL DEFAULT 0,
+                 data TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS messages_from ON agent_messages(sender);
+             CREATE INDEX IF NOT EXISTS messages_to ON agent_messages(recipient);
+             CREATE TABLE IF NOT EXISTS proposal_decisions (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 recipient TEXT NOT NULL,
+                 feedback TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS decisions_to ON proposal_decisions(recipient);
              CREATE TABLE IF NOT EXISTS app_state (
                  key TEXT PRIMARY KEY,
                  data TEXT NOT NULL
@@ -163,8 +179,12 @@ impl Cache {
 
     /// The stack `pr` was last seen in, with `focus` pointing at `pr`.
     pub fn stack(&self, pr: &PrRef) -> Result<Option<StackSnapshot>> {
-        let data: Option<String> = self
-            .reader()?
+        let conn = self.reader()?;
+        Self::read_stack(&conn, pr)
+    }
+
+    fn read_stack(conn: &Connection, pr: &PrRef) -> Result<Option<StackSnapshot>> {
+        let data: Option<String> = conn
             .query_row("SELECT data FROM stack_snapshots WHERE pr = ?1", [pr.to_string()], |row| row.get(0))
             .optional()?;
         let Some(mut snapshot) = data.map(|d| serde_json::from_str::<StackSnapshot>(&d).map_err(Error::codec)).transpose()? else {
@@ -205,16 +225,95 @@ impl Cache {
     }
 
     pub fn put_draft(&self, draft: &Draft) -> Result<()> {
+        Self::write_draft(&self.conn(), draft)
+    }
+
+    fn write_draft(conn: &Connection, draft: &Draft) -> Result<()> {
         let data = serde_json::to_string(draft).map_err(Error::codec)?;
-        self.conn().execute(
+        conn.execute(
             "INSERT OR REPLACE INTO drafts (id, repo, pr, data) VALUES (?1, ?2, ?3, ?4)",
             params![draft.id, draft.repo, draft.pr as i64, data],
         )?;
         Ok(())
     }
 
+    fn duplicate(conn: &Connection, draft: &Draft) -> Result<Option<Draft>> {
+        let mut stmt = conn.prepare("SELECT data FROM drafts WHERE repo = ?1 AND pr = ?2 AND id != ?3")?;
+        let rows = stmt.query_map(params![draft.repo, draft.pr as i64, draft.id], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            // As in drafts(), leave entries from newer builds alone.
+            let Ok(existing) = serde_json::from_str::<Draft>(&row?) else { continue };
+            if existing.status != DraftStatus::Posted && existing.same_comment(draft) {
+                return Ok(Some(existing));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Reserve the writer before checking: two simultaneous submissions share one ID and owner.
+    pub(crate) fn add_unique_draft(&self, draft: Draft, seen: Option<&ReviewThread>) -> Result<(Draft, bool)> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(thread) = seen {
+            Self::check_resolution(&tx, &draft, Some(thread))?;
+        }
+        if let Some(existing) = Self::duplicate(&tx, &draft)? {
+            return Ok((existing, false));
+        }
+        Self::write_draft(&tx, &draft)?;
+        tx.commit()?;
+        Ok((draft, true))
+    }
+
+    fn check_resolution(conn: &Connection, draft: &Draft, seen: Option<&ReviewThread>) -> Result<()> {
+        let pr = PrRef::parse(&format!("{}#{}", draft.repo, draft.pr))?;
+        if Self::read_stack(conn, &pr)?.is_none_or(|s| s.heads[s.stack.focus] != draft.commit) {
+            return Err(Error::Assistant("review revision changed; reload before resolving".into()));
+        }
+        let threads = Self::read_threads(conn, &draft.repo, draft.pr)?.unwrap_or_default();
+        let thread = threads.iter().find(|t| Some(&t.id) == draft.thread_id.as_ref())
+            .ok_or_else(|| Error::Assistant("review thread no longer available".into()))?;
+        if thread.resolved {
+            return Err(Error::Assistant("thread already resolved".into()));
+        }
+        if seen.is_some_and(|old| old != thread) {
+            return Err(Error::Assistant("review thread changed; call list_review_threads again".into()));
+        }
+        Ok(())
+    }
+
+    /// Read and change a single draft under the same writer lock, including ownership checks.
+    /// A change returning None deletes it. A missing draft is never recreated.
+    pub(crate) fn change_draft(&self, id: &str, action: DraftAction, change: impl FnOnce(Option<Draft>) -> Result<Option<Draft>>) -> Result<Option<Draft>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let data: Option<String> = tx.query_row("SELECT data FROM drafts WHERE id = ?1", [id], |row| row.get(0)).optional()?;
+        let current: Option<Draft> = data.map(|d| serde_json::from_str(&d).map_err(Error::codec)).transpose()?;
+        if let Some(d) = current.as_ref().filter(|d| d.kind == DraftKind::Resolve && d.status == DraftStatus::Suggested && matches!(action, DraftAction::Update)) {
+            Self::check_resolution(&tx, d, None)?;
+            if Self::duplicate(&tx, d)?.is_some() {
+                return Err(Error::Assistant("resolution already queued".into()));
+            }
+        }
+        // Roll back the feedback too if the change fails its version or ownership check.
+        if let Some((recipient, feedback)) = current.as_ref().and_then(|d| d.decision(action)) {
+            tx.execute("INSERT INTO proposal_decisions (recipient, feedback) VALUES (?1, ?2)", params![recipient, feedback])?;
+        }
+        let changed = change(current)?;
+        if let Some(draft) = &changed {
+            if draft.auto_owner.is_some() && Self::duplicate(&tx, draft)?.is_some() {
+                return Err(Error::Assistant("an identical comment already exists here".into()));
+            }
+            Self::write_draft(&tx, draft)?;
+        } else {
+            tx.execute("DELETE FROM drafts WHERE id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     pub fn delete_draft(&self, id: &str) -> Result<()> {
-        self.conn().execute("DELETE FROM drafts WHERE id = ?1", [id])?;
+        self.change_draft(id, DraftAction::Delete, |_| Ok(None))?;
         Ok(())
     }
 
@@ -290,8 +389,12 @@ impl Cache {
     }
 
     pub fn threads(&self, repo: &str, pr: u64) -> Result<Option<Vec<ReviewThread>>> {
-        let data: Option<String> = self
-            .reader()?
+        let conn = self.reader()?;
+        Self::read_threads(&conn, repo, pr)
+    }
+
+    fn read_threads(conn: &Connection, repo: &str, pr: u64) -> Result<Option<Vec<ReviewThread>>> {
+        let data: Option<String> = conn
             .query_row("SELECT data FROM threads WHERE repo = ?1 AND pr = ?2", params![repo, pr as i64], |row| row.get(0))
             .optional()?;
         data.map(|d| serde_json::from_str(&d).map_err(Error::codec)).transpose()
@@ -334,25 +437,95 @@ impl Cache {
         Ok(checkpoints)
     }
 
-    pub fn put_assistant_thread(&self, thread: &crate::assistant::Thread) -> Result<()> {
-        let data = serde_json::to_string(thread).map_err(Error::codec)?;
+    pub(crate) fn enqueue(&self, message: &AgentMessage) -> Result<()> {
+        let data = serde_json::to_string(message).map_err(Error::codec)?;
         self.conn().execute(
-            "INSERT OR REPLACE INTO assistant_threads (id, repo, data) VALUES (?1, ?2, ?3)",
-            params![thread.id, thread.repo, data],
+            "INSERT INTO agent_messages (sender, recipient, data) VALUES (?1, ?2, ?3)",
+            params![message.sender, message.recipient, data],
         )?;
         Ok(())
     }
 
+    pub(crate) fn pending_messages(&self, id: &str) -> Result<(i64, Vec<AgentMessage>)> {
+        let conn = self.reader()?;
+        let mut stmt = conn.prepare("SELECT seq, data FROM agent_messages WHERE recipient = ?1 AND delivered = 0 ORDER BY seq")?;
+        let mut rows = stmt.query([id])?;
+        let mut through = 0;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next()? {
+            through = row.get(0)?;
+            messages.push(serde_json::from_str(&row.get::<_, String>(1)?).map_err(Error::codec)?);
+        }
+        Ok((through, messages))
+    }
+
+    pub(crate) fn load_mail(&self, thread: &mut crate::assistant::Thread) -> Result<()> {
+        let conn = self.reader()?;
+        let mut stmt = conn.prepare("SELECT seq, delivered, data FROM agent_messages WHERE sender = ?1 OR recipient = ?1 ORDER BY seq")?;
+        let mut rows = stmt.query([&thread.id])?;
+        thread.agent_messages.clear();
+        thread.pending_mail = 0;
+        while let Some(row) = rows.next()? {
+            let mut message: AgentMessage = serde_json::from_str(&row.get::<_, String>(2)?).map_err(Error::codec)?;
+            message.seq = row.get(0)?;
+            if message.recipient == thread.id && !row.get::<_, bool>(1)? { thread.pending_mail = row.get(0)?; }
+            thread.agent_messages.push(message);
+        }
+        Ok(())
+    }
+
+    pub fn put_assistant_thread(&self, thread: &crate::assistant::Thread) -> Result<()> {
+        self.save_turn(thread, 0, 0)
+    }
+
+    /// Kept separate from the mailbox: a reviewer decision never schedules a turn.
+    pub(crate) fn pending_decisions(&self, id: &str) -> Result<(i64, String)> {
+        let conn = self.reader()?;
+        let mut stmt = conn.prepare("SELECT seq, feedback FROM proposal_decisions WHERE recipient = ?1 ORDER BY seq")?;
+        let mut rows = stmt.query([id])?;
+        let mut through = 0;
+        let mut feedback = String::new();
+        while let Some(row) = rows.next()? {
+            through = row.get(0)?;
+            feedback.push_str(&row.get::<_, String>(1)?);
+            feedback.push('\n');
+        }
+        Ok((through, feedback))
+    }
+
+    /// Acknowledge only the batch this turn saw, atomically with its answer.
+    pub(crate) fn save_turn(&self, thread: &crate::assistant::Thread, through: i64, decisions_through: i64) -> Result<()> {
+        let data = serde_json::to_string(thread).map_err(Error::codec)?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO assistant_threads (id, repo, data) VALUES (?1, ?2, ?3)",
+            params![thread.id, thread.repo, data],
+        )?;
+        if through > 0 {
+            tx.execute("UPDATE agent_messages SET delivered = 1 WHERE recipient = ?1 AND seq <= ?2", params![thread.id, through])?;
+        }
+        if decisions_through > 0 {
+            tx.execute("DELETE FROM proposal_decisions WHERE recipient = ?1 AND seq <= ?2", params![thread.id, decisions_through])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn assistant_thread(&self, id: &str) -> Result<Option<crate::assistant::Thread>> {
-        let data: Option<String> =
-            self.reader()?.query_row("SELECT data FROM assistant_threads WHERE id = ?1", [id], |row| row.get(0)).optional()?;
+        // A development build can share this cache. Never resume its specialized sessions
+        // as ordinary chats: saving the next turn would discard their role and progress.
+        let data: Option<String> = self.reader()?.query_row(
+            "SELECT data FROM assistant_threads WHERE id = ?1 AND json_extract(data, '$.walkthrough') IS NULL",
+            [id], |row| row.get(0),
+        ).optional()?;
         data.map(|d| serde_json::from_str(&d).map_err(Error::codec)).transpose()
     }
 
     /// A repo's assistant threads, oldest first.
     pub fn assistant_threads(&self, repo: &str) -> Result<Vec<crate::assistant::Thread>> {
         let conn = self.reader()?;
-        let mut statement = conn.prepare("SELECT data FROM assistant_threads WHERE repo = ?1")?;
+        let mut statement = conn.prepare("SELECT data FROM assistant_threads WHERE repo = ?1 AND json_extract(data, '$.walkthrough') IS NULL")?;
         let rows = statement.query_map([repo], |row| row.get::<_, String>(0))?;
         let mut threads: Vec<crate::assistant::Thread> = Vec::new();
         for data in rows {
@@ -363,7 +536,12 @@ impl Cache {
     }
 
     pub fn delete_assistant_thread(&self, id: &str) -> Result<()> {
-        self.conn().execute("DELETE FROM assistant_threads WHERE id = ?1", [id])?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM assistant_threads WHERE id = ?1", [id])?;
+        tx.execute("DELETE FROM agent_messages WHERE sender = ?1 OR recipient = ?1", [id])?;
+        tx.execute("DELETE FROM proposal_decisions WHERE recipient = ?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 

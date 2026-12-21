@@ -22,12 +22,31 @@ pub enum DraftKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DraftStatus {
+    /// A local proposal, not a draft until the reviewer accepts it.
+    Suggested,
     Draft,
     /// Sent, outcome unknown (network failed mid-request); reconciled before the next submit.
     Posting,
     Posted,
     /// GitHub rejected it; `error` says why. Stays local until fixed or deleted.
     Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftChange {
+    pub id: String,
+    pub author: String,
+    pub reason: String,
+    /// None means remove this draft.
+    pub body: Option<String>,
+}
+
+/// Distinguish reviewer decisions from an agent revising its own suggestion.
+pub(crate) enum DraftAction {
+    Agent,
+    Update,
+    Delete,
+    DecideChange { apply: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +77,11 @@ pub struct Draft {
     /// Written by the assistant (shown as such until posted).
     #[serde(default)]
     pub assistant: bool,
+    /// Only an untouched automatic draft or pending suggestion grants its creator write access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<DraftChange>,
     pub status: DraftStatus,
     pub error: Option<String>,
     /// Marker embedded in what was sent, to recognise it if the outcome was unknown.
@@ -67,8 +91,36 @@ pub struct Draft {
 }
 
 impl Draft {
+    /// Recipient and feedback for a proposal closed by this action.
+    pub(crate) fn decision(&self, action: DraftAction) -> Option<(&str, String)> {
+        if self.status == DraftStatus::Suggested {
+            let verb = match action {
+                DraftAction::Update => "accepted",
+                DraftAction::Delete => "dismissed",
+                _ => return None,
+            };
+            return Some((self.auto_owner.as_deref()?, format!("Reviewer {verb} suggestion {}.", self.id)));
+        }
+        let change = self.change.as_ref()?;
+        let verb = match action {
+            DraftAction::DecideChange { apply: true } => "Reviewer applied",
+            DraftAction::DecideChange { apply: false } => "Reviewer dismissed",
+            _ => "Draft changed or removed, invalidating",
+        };
+        Some((&change.author, format!("{verb} proposed change {}.", change.id)))
+    }
+
     pub fn is_pending(&self) -> bool {
-        self.status != DraftStatus::Posted
+        matches!(self.status, DraftStatus::Draft | DraftStatus::Posting | DraftStatus::Failed)
+    }
+
+    pub(crate) fn same_comment(&self, other: &Self) -> bool {
+        if self.kind == DraftKind::Resolve {
+            return self.repo == other.repo && self.pr == other.pr && self.kind == other.kind && self.thread_id == other.thread_id;
+        }
+        self.repo == other.repo && self.pr == other.pr && self.kind == other.kind && self.path == other.path
+            && self.side == other.side && self.line == other.line && self.start_line == other.start_line
+            && self.as_file == other.as_file && (self.line.is_none() || self.commit == other.commit) && self.body == other.body
     }
 }
 

@@ -7,7 +7,7 @@ use gpui_kit::component::input::{Enter, IndentInline, InputEvent, OutdentInline,
 use gpui_kit::prelude::*;
 use gpui_kit::{
     div, px, AnyElement, App, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, KeyBinding, Render, SharedString, Subscription, Window,
+    FontWeight, KeyBinding, Render, SharedString, Subscription, TestSupportExt, Window,
 };
 use wispy_core::drafts::{DraftKind, DraftStatus};
 use wispy_core::github::{ReviewThread, ThreadComment};
@@ -400,7 +400,7 @@ impl DiffViewer {
             .py(u(6.))
             .pl(indent)
             .pr(u(24.))
-            .bg(p.bg)
+            .bg(if self.flash_comment.as_deref() == Some(key) { p.selection } else { p.bg })
             .font_family(crate::ui::sans_family(cx))
             .text_size(u(13.))
             .line_height(u(18.))
@@ -431,10 +431,11 @@ impl DiffViewer {
         let outdated = draft.kind == DraftKind::Line && shown.line.is_none();
         let opts = self.markdown_options(cx);
         let body = crate::markdown::markdown(SharedString::from(format!("draft-{id}")), &draft.body, true, &opts);
-        let (edit_id, delete_id) = (id.clone(), id.clone());
-        let (pr, path) = (shown.pr_index as usize, shown.path.clone().or_else(|| draft.path.clone()).unwrap_or_default());
-        let initial = draft.body.clone();
+        let suggested = draft.status == DraftStatus::Suggested;
+        let edit = shown.clone();
+        let delete_id = id.clone();
         card(&p)
+            .when(suggested, |d| d.border_color(p.accent))
             .when(draft.status == DraftStatus::Failed, |d| d.border_color(p.del_fg))
             .child(
                 div()
@@ -442,13 +443,39 @@ impl DiffViewer {
                     .items_center()
                     .gap(u(8.))
                     .text_size(u(12.))
-                    .child(status_badge("Draft", BadgeKind::Plain, cx))
+                    .child(if suggested {
+                        crate::ui::badge("Suggestion", p.accent, p.accent.opacity(0.12))
+                    } else {
+                        status_badge("Draft", BadgeKind::Plain, cx)
+                    })
                     .when(draft.assistant, |d| d.child(status_badge("by the assistant", BadgeKind::Plain, cx)))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(label.clone()))
                     .when(outdated, |d| d.child(status_badge("outdated — lines changed since", BadgeKind::Warn, cx)))
                     .when(draft.status == DraftStatus::Posting, |d| d.child(status_badge("sending…", BadgeKind::Plain, cx))),
             )
             .child(body)
+            .when_some(draft.change.as_ref(), |d, change| {
+                let action = if change.body.is_some() { "Apply edit" } else { "Remove draft" };
+                d.child(div().flex().flex_col().gap(u(6.)).p(u(8.)).border_l_2().border_color(p.accent)
+                    .child(div().text_color(p.accent).child(if change.body.is_some() { "Suggested edit" } else { "Suggested removal" }))
+                    .child(change.reason.clone())
+                    .when_some(change.body.as_ref(), |d, text| d.child(crate::markdown::markdown(SharedString::from(format!("proposed-{}", change.id)), text, true, &opts)))
+                    .child(div().flex().gap(u(6.)).children([(true, action), (false, "Dismiss")].into_iter().map(|(apply, label)| {
+                        let (draft, change) = (id.clone(), change.id.clone());
+                        button(label, apply, cx).id(SharedString::from(format!("draft-change-{apply}-{id}")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let task = this.backend.decide_draft_change(draft.clone(), change.clone(), apply);
+                                let session = this.session.clone();
+                                cx.spawn(async move |_, cx| {
+                                    let result = task.await;
+                                    let _ = session.update(cx, |s, cx| {
+                                        if let Err(err) = result { s.error = Some(err); }
+                                        s.refresh_drafts(cx);
+                                    });
+                                }).detach();
+                            })).test_support()
+                    }))))
+            })
             .when(draft.status == DraftStatus::Failed, |d| {
                 d.child(div().text_size(u(12.)).text_color(p.del_fg).child(format!("GitHub rejected this: {}", draft.error.clone().unwrap_or_default())))
             })
@@ -456,22 +483,31 @@ impl DiffViewer {
                 div()
                     .flex()
                     .gap(u(8.))
+                    .when(suggested, |d| {
+                        let (accept_id, body) = (id.clone(), draft.body.clone());
+                        d.child(button("Add draft", true, cx).id(SharedString::from(format!("accept-{id}"))).on_click(cx.listener(move |this, _, _, cx| {
+                            this.edit_draft(accept_id.clone(), body.clone(), cx)
+                        })).test_support())
+                    })
                     .child(button("Edit", false, cx).id(SharedString::from(format!("edit-{id}"))).on_click(cx.listener(move |this, _, window, cx| {
-                        this.edit_draft_open(edit_id.clone(), label.clone(), initial.clone(), pr, path.clone(), window, cx)
-                    })))
+                        this.edit_draft_open(&edit, &label, window, cx)
+                    })).test_support())
                     .child(
-                        button("Delete", false, cx)
-                            .id(SharedString::from(format!("delete-{id}")))
-                            .on_click(cx.listener(move |this, _, _, cx| this.delete_draft(delete_id.clone(), cx))),
+                        button(if suggested { "Dismiss" } else { "Delete" }, false, cx)
+                            .id(SharedString::from(if suggested { format!("dismiss-{id}") } else { format!("delete-{id}") }))
+                            .on_click(cx.listener(move |this, _, _, cx| this.delete_draft(delete_id.clone(), cx))).test_support(),
                     ),
             )
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn edit_draft_open(&mut self, id: String, label: String, initial: String, pr: usize, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        let source = Some((self.backend.clone(), self.stack_id.clone(), pr, path));
-        let composer = cx.new(|cx| Composer::new(format!("Edit draft · {label}"), initial, "Save", None, None, source, window, cx));
+    fn edit_draft_open(&mut self, shown: &ShownDraft, label: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = &shown.draft;
+        let id = draft.id.clone();
+        let path = shown.path.clone().or_else(|| draft.path.clone()).unwrap_or_default();
+        let source = Some((self.backend.clone(), self.stack_id.clone(), shown.pr_index as usize, path));
+        let (title, save) = if draft.status == DraftStatus::Suggested { ("Edit suggestion", "Add draft") } else { ("Edit draft", "Save") };
+        let composer = cx.new(|cx| Composer::new(format!("{title} · {label}"), draft.body.clone(), save, None, None, source, window, cx));
         let key = format!("draft:{id}");
         let draft_id = id.clone();
         cx.subscribe_in(&composer, window, move |this, _, event: &ComposerEvent, window, cx| match event {
@@ -499,6 +535,7 @@ impl DiffViewer {
         let pending: Vec<ShownDraft> = s.drafts.iter().filter(|d| d.draft.thread_id.as_deref() == Some(thread.id.as_str())).cloned().collect();
         let replies: Vec<ShownDraft> = pending.iter().filter(|d| d.draft.kind == DraftKind::Reply).cloned().collect();
         let resolving = pending.iter().find(|d| d.draft.kind == DraftKind::Resolve).cloned();
+        let proposal = resolving.as_ref().filter(|r| r.draft.status == DraftStatus::Suggested);
         let number = self.prs[pr_index].number;
         let where_ = if thread.file_level {
             "file".to_string()
@@ -550,13 +587,13 @@ impl DiffViewer {
                     .child(button("Reply", false, cx).id(SharedString::from(format!("reply-{id}"))).on_click(cx.listener(move |this, _, window, cx| {
                         this.open_reply(reply_id.clone(), pr_index, path.clone(), reply_to, window, cx)
                     })))
-                    .when(!thread.resolved, |d| match resolving {
+                    .when(!thread.resolved && proposal.is_none(), |d| match &resolving {
                         Some(r) => {
                             let draft_id = r.draft.id.clone();
                             d.child(
                                 button("Resolves on submit · undo", false, cx)
                                     .id(SharedString::from(format!("unresolve-{id}")))
-                                    .on_click(cx.listener(move |this, _, _, cx| this.delete_draft(draft_id.clone(), cx))),
+                                    .on_click(cx.listener(move |this, _, _, cx| this.delete_draft(draft_id.clone(), cx))).test_support(),
                             )
                         }
                         None => d.child(button("Resolve", false, cx).id(SharedString::from(format!("resolve-{id}"))).on_click(cx.listener(
@@ -609,6 +646,19 @@ impl DiffViewer {
             )
             .children(comments)
             .children(replies_el)
+            .when_some(proposal, |d, shown| {
+                let draft = &shown.draft;
+                let accept = draft.id.clone();
+                let dismiss = draft.id.clone();
+                d.child(div().flex().flex_col().gap(u(6.)).pl(u(10.)).border_l_2().border_color(p.accent)
+                    .child(div().text_color(p.accent).child("Suggested resolution"))
+                    .child(draft.body.clone())
+                    .child(div().flex().gap(u(8.))
+                        .when(!thread.resolved, |d| d.child(button("Resolve on submit", true, cx).id(SharedString::from(format!("accept-{accept}")))
+                            .on_click(cx.listener(move |this, _, _, cx| this.edit_draft(accept.clone(), String::new(), cx))).test_support()))
+                        .child(button("Dismiss", false, cx).id(SharedString::from(format!("dismiss-{dismiss}")))
+                            .on_click(cx.listener(move |this, _, _, cx| this.delete_draft(dismiss.clone(), cx))).test_support())))
+            })
             .child(actions)
             .into_any_element()
     }

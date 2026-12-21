@@ -876,6 +876,14 @@ impl Backend {
         async move { task.await.map_err(|e| e.to_string())? }
     }
 
+    pub fn decide_draft_change(self: &Arc<Self>, draft: String, change: String, apply: bool) -> impl Future<Output = Result<Option<Draft>, String>> + Send + 'static {
+        let backend = self.clone();
+        async move {
+            let service = backend.service()?;
+            backend.blocking(move || service.decide_draft_change(&draft, &change, apply)).await
+        }
+    }
+
     pub fn update_draft(
         self: &Arc<Self>,
         id: String,
