@@ -497,10 +497,11 @@ impl AssistantPanel {
         };
         let p = palette(cx).clone();
         Some(div().map(|d| if self.detached { d.flex_1().min_h(px(0.)).w_full() } else { d.flex_none().w(u(self.width)).h_full().border_l_1() })
-            .border_color(p.border).font_family(crate::ui::sans_family(cx)).flex().flex_col().bg(p.bg_sidebar).text_color(p.fg).text_size(u(13.)).p(u(12.)).gap(u(10.))
+            .border_color(p.border).font_family(crate::ui::sans_family(cx)).flex().flex_col().bg(p.bg_sidebar).text_color(p.fg).text_size(u(13.)).gap(u(10.))
+            .child(self.panel_tabs(cx))
             .key_context("Assistant").track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &CloseAssistant, _, cx| { this.walk.as_mut().unwrap().history_index = None; cx.notify(); }))
-            .child(div().flex().items_center().gap(u(6.))
+            .child(div().px(u(12.)).flex().items_center().gap(u(6.))
                 .child(button("‹ Walkthrough", false, cx).id("history-back").on_click(cx.listener(|this, _, _, cx| {
                     this.walk.as_mut().unwrap().history_index = None; cx.notify();
                 })).test_support())
@@ -511,8 +512,8 @@ impl AssistantPanel {
                         this.walk.as_mut().unwrap().history_index = Some(i); cx.notify();
                     })).test_support())
                 })))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{title} · read only")))
-            .child(div().id(SharedString::from(format!("history-{}", t.id))).flex_1().min_h(px(0.)).overflow_y_scroll()
+            .child(div().px(u(12.)).font_weight(FontWeight::SEMIBOLD).child(format!("{title} · read only")))
+            .child(div().px(u(12.)).id(SharedString::from(format!("history-{}", t.id))).flex_1().min_h(px(0.)).overflow_y_scroll()
                 .when_some(t.plan.as_ref(), |d, plan| d.child(crate::markdown::markdown("history-plan", &plan.goal, false, opts))
                     .child(plan.blocks.iter().enumerate().map(|(i,b)| format!("{}. {}", i + 1, b.title)).collect::<Vec<_>>().join("\n")))
                 .children(t.messages.iter().enumerate().skip(1).map(|(i,m)| div().py(u(8.)).border_t_1().border_color(p.border)
@@ -734,18 +735,48 @@ impl AssistantPanel {
     }
 
     pub(super) fn walk_header(&self, cx: &Context<Self>) -> AnyElement {
-        let header = div().flex().flex_1().min_w(px(0.)).items_center().gap(u(8.));
-        match &self.walk.as_ref().unwrap().role {
-            WalkthroughRole::Planner => header.child(div().font_weight(FontWeight::SEMIBOLD).child("Walkthrough")).child(self.view_label.clone()),
+        let walk = self.walk.as_ref().unwrap();
+        let header = div().flex().flex_auto().min_w(px(0.)).items_center().gap(u(6.));
+        let header = match &walk.role {
+            WalkthroughRole::Planner => header.child(div().font_weight(FontWeight::SEMIBOLD).child("Walkthrough"))
+                .child(div().min_w(px(0.)).text_ellipsis().child(self.view_label.clone())),
             WalkthroughRole::Block { index, plan } => header
                 .child(button("‹ All blocks", false, cx).id("walkthrough-overview")
                     .on_click(cx.listener(|this, _, _, cx| this.walk_overview(cx))).test_support())
                 .child(format!("Block {} of {}", index + 1, plan.blocks.len())),
-        }.when(self.planner().is_some(), |d| {
-            let paused = self.walk.as_ref().unwrap().paused;
-            d.child(button(if paused { "Resume agents" } else { "Pause agents" }, paused, cx)
-                .id("walkthrough-pause").on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))).test_support())
-        }).into_any_element()
+        };
+        let overview = !self.in_block() && walk.activity.is_none() && !walk.confirm_regenerate;
+        let prepare = !walk.paused && self.pending.is_none() && !walk.loading && walk.queue.is_empty()
+            && self.planner().is_some_and(|t| (0..t.block_ids.len()).any(|i| self.unstarted(i)));
+        let actions = div().flex().flex_none().items_center().gap(u(2.))
+            .when(self.planner().is_some(), |d| {
+                let (icon, label) = if walk.paused { ("play", "Resume agents") } else { ("pause", "Pause agents") };
+                d.child(icon_button("walkthrough-pause", icon, label, cx).when(walk.paused, |d| d.bg(palette(cx).selection))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))).test_support())
+            })
+            .when(prepare && !walk.confirm_regenerate, |d| d.child(icon_button("walkthrough-prepare", "fast-forward", "Prepare all", cx)
+                .on_click(cx.listener(|this, _, _, cx| this.prepare_all(cx))).test_support()))
+            .when(overview && self.threads.iter().any(|t| !t.agent_messages.is_empty()), |d| d.child(icon_button("walkthrough-activity", "activity", "Activity", cx)
+                .on_click(cx.listener(|this, _, _, cx| { this.walk.as_mut().unwrap().activity = Some(0); cx.notify(); })).test_support()))
+            .when(overview && !walk.history.is_empty(), |d| d.child(icon_button("walkthrough-history", "clock", "History", cx)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let walk = this.walk.as_mut().unwrap();
+                    walk.history_index = walk.history.len().checked_sub(1);
+                    window.focus(&this.focus, cx); cx.notify();
+                })).test_support()))
+            .when(overview && self.planner().is_some() && self.pending.is_none() && walk.background.is_empty() && !walk.loading, |d| {
+                d.child(icon_button("walkthrough-regenerate", "refresh-cw", "Regenerate walkthrough", cx)
+                    .on_click(cx.listener(|this, _, _, cx| { this.walk.as_mut().unwrap().confirm_regenerate = true; cx.notify(); })).test_support())
+            });
+        div().flex().flex_wrap().items_center().justify_end().gap(u(6.)).w_full()
+            .child(header)
+            .child(div().flex().items_center().gap(u(6.))
+                .when(!walk.preparing.is_empty(), |d| {
+                    let n = walk.preparing.len() + walk.queue.len();
+                    d.child(div().text_size(u(12.)).text_color(palette(cx).fg_muted).child(if n == 1 { "Preparing 1 block…".into() } else { format!("Preparing {n} blocks…") }))
+                })
+                .child(actions))
+            .into_any_element()
     }
 
     pub(super) fn walk_controls(&self, opts: &RenderOptions, cx: &Context<Self>) -> AnyElement {
@@ -840,25 +871,12 @@ impl AssistantPanel {
                     }))).into_any_element();
             }
         }
-        let section = section.child(div().flex().flex_wrap().items_center().gap(u(6.))
-            .when(self.threads.iter().any(|t| !t.agent_messages.is_empty()), |d| d.child(button("Activity", false, cx).id("walkthrough-activity")
-                .on_click(cx.listener(|this, _, _, cx| { this.walk.as_mut().unwrap().activity = Some(0); cx.notify(); })).test_support()))
-            .when(!walk.history.is_empty() && !walk.confirm_regenerate, |d| d.child(button("History", false, cx).id("walkthrough-history")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    let walk = this.walk.as_mut().unwrap();
-                    walk.history_index = walk.history.len().checked_sub(1);
-                    window.focus(&this.focus, cx); cx.notify();
-                })).test_support()))
-            .when(self.planner().is_some() && self.pending.is_none() && walk.background.is_empty() && !walk.loading, |d| {
-                if walk.confirm_regenerate {
-                    d.child(div().w_full().child("Archive discussions and suggestions? Drafts stay."))
-                        .child(button("Regenerate", true, cx).id("regenerate-confirm").on_click(cx.listener(|this, _, _, cx| this.regenerate(cx))).test_support())
-                        .child(button("Cancel", false, cx).id("regenerate-cancel").on_click(cx.listener(|this, _, _, cx| { this.walk.as_mut().unwrap().confirm_regenerate = false; cx.notify(); })).test_support())
-                } else {
-                    d.child(button("Regenerate walkthrough", false, cx).id("walkthrough-regenerate")
-                        .on_click(cx.listener(|this, _, _, cx| { this.walk.as_mut().unwrap().confirm_regenerate = true; cx.notify(); })).test_support())
-                }
-            }));
+        let section = section.when(walk.confirm_regenerate && self.pending.is_none() && walk.background.is_empty() && !walk.loading, |d| {
+            d.child("Archive discussions and suggestions? Drafts stay.")
+                .child(div().flex().gap(u(6.))
+                    .child(button("Regenerate", true, cx).id("regenerate-confirm").on_click(cx.listener(|this, _, _, cx| this.regenerate(cx))).test_support())
+                    .child(button("Cancel", false, cx).id("regenerate-cancel").on_click(cx.listener(|this, _, _, cx| { this.walk.as_mut().unwrap().confirm_regenerate = false; cx.notify(); })).test_support()))
+        });
         let Some(plan) = self.planner().and_then(|t| t.plan.as_ref()) else {
             return if walk.loading || self.pending.is_some() {
                 section.child(if walk.loading { "Loading walkthrough…" } else { "Planning review blocks…" })
@@ -953,13 +971,7 @@ impl AssistantPanel {
                         .child(button("Apply", true, cx).id("apply-plan").on_click(cx.listener(|this, _, _, cx| this.decide_change(true, cx))).test_support())
                         .child(button("Dismiss", false, cx).id("dismiss-plan").on_click(cx.listener(|this, _, _, cx| this.decide_change(false, cx))).test_support())))
             })
-            .when(!walk.preparing.is_empty(), |d| {
-                let n = walk.preparing.len() + walk.queue.len();
-                d.child(div().text_color(p.fg_muted).child(if n == 1 { "Preparing 1 block…".into() } else { format!("Preparing {n} blocks…") }))
-            })
-            .when(!walk.paused && self.pending.is_none() && !walk.loading && walk.queue.is_empty() && (0..count).any(|i| self.unstarted(i)), |d| {
-                d.child(button("Prepare all", false, cx).id("walkthrough-prepare").on_click(cx.listener(|this, _, _, cx| this.prepare_all(cx))).test_support())
-            }).into_any_element()
+            .into_any_element()
     }
 
     fn block_row(&self, plan: &WalkthroughPlan, i: usize, selected: usize, cx: &Context<Self>) -> AnyElement {

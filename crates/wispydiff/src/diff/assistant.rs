@@ -1255,6 +1255,7 @@ impl AssistantPanel {
                 cx.notify();
             }))
             .when_some(menu, |d, menu| d.child(deferred(anchored().child(div().mt(u(20.)).child(menu)))))
+            .test_support()
             .into_any_element()
     }
 
@@ -1378,6 +1379,33 @@ impl Focusable for AssistantPanel {
     }
 }
 
+impl AssistantPanel {
+    fn panel_tabs(&self, cx: &Context<Self>) -> gpui_kit::Div {
+        let p = palette(cx).clone();
+        let walking = self.walk.is_some();
+        let detached = self.detached;
+        let progress = self.session.upgrade().and_then(|s| s.read(cx).repo())
+            .and_then(|repo| settings::get::<String>(cx, &format!("walkthrough.progress.{repo}{:?}", self.view_prs)));
+        let label = progress.map_or_else(|| "Walkthrough".to_string(), |p| format!("Walkthrough {p}"));
+        div().flex().flex_none().items_center().gap(u(4.)).px(u(8.)).pt(u(6.))
+            .children([("assistant-tab", "Assistant".to_string(), !walking), ("walkthrough-button", label, walking)].into_iter().map(|(id, name, current)| {
+                div().id(id).min_w(px(0.)).text_ellipsis().text_size(u(12.)).px(u(8.)).py(u(4.)).rounded(u(5.)).child(name)
+                    .when(current, |d| d.bg(p.selection).font_weight(FontWeight::SEMIBOLD))
+                    .when(!current, |d| d.text_color(p.fg_muted).cursor_pointer().hover(|d| d.bg(p.bg_elevated))
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(AssistantPanelEvent::SwitchPanel))))
+                    .test_support()
+            }))
+            .child(div().flex_1())
+            .child(if detached {
+                icon_button("assistant-dock", "panel-right", "Dock", cx)
+            } else {
+                icon_button("assistant-detach", "picture-in-picture-2", "Pop out", cx)
+            }.on_click(cx.listener(move |_, _, _, cx| cx.emit(if detached { AssistantPanelEvent::Dock } else { AssistantPanelEvent::Detach }))).test_support())
+            .when(!detached, |d| d.child(icon_button(if walking { "walkthrough-close" } else { "assistant-close" }, "close", "Close", cx)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(AssistantPanelEvent::Close))).test_support()))
+    }
+}
+
 impl Render for AssistantPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx).clone();
@@ -1497,10 +1525,6 @@ impl Render for AssistantPanel {
         let walking = self.walk.is_some();
         let delete_id = active.as_ref().filter(|_| !walking).map(|t| t.id.clone());
         let detached = self.detached;
-        let tabs = !detached && (walking || self.session.upgrade().is_some_and(|s| s.read(cx).walkthrough.current().is_some()));
-        let progress = self.session.upgrade().and_then(|s| s.read(cx).repo())
-            .and_then(|repo| settings::get::<String>(cx, &format!("walkthrough.progress.{repo}{:?}", self.view_prs)));
-        let walkthrough_label = progress.map_or_else(|| "Walkthrough".to_string(), |p| format!("Walkthrough {p}"));
         let el = div()
             .key_context(if self.in_block() { "Assistant WalkBlock" } else if walking { "Assistant WalkOverview" } else { "Assistant" })
             .track_focus(&self.focus)
@@ -1543,16 +1567,7 @@ impl Render for AssistantPanel {
             .border_color(p.border)
             .font_family(crate::ui::sans_family(cx))
             .text_size(u(13.))
-            .when(tabs, |d| {
-                d.child(div().flex().gap(u(6.)).px(u(8.)).pt(u(6.)).children(["Assistant".to_string(), walkthrough_label.clone()].into_iter().enumerate().map(|(i, name)| {
-                    let current = (i == 1) == walking;
-                    div().id(if i == 1 { "walkthrough-button" } else { "assistant-tab" }).text_size(u(12.)).px(u(8.)).py(u(4.)).rounded(u(5.)).child(name)
-                        .when(current, |d| d.bg(p.selection).font_weight(FontWeight::SEMIBOLD))
-                        .when(!current, |d| d.text_color(p.fg_muted).cursor_pointer().hover(|d| d.bg(p.bg_elevated))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(AssistantPanelEvent::SwitchPanel))))
-                        .test_support()
-                })))
-            })
+            .child(self.panel_tabs(cx))
             .child(
                 div()
                     .flex()
@@ -1563,8 +1578,6 @@ impl Render for AssistantPanel {
                     .border_color(p.border)
                     .when(walking, |d| d.child(self.walk_header(cx)))
                     .when(!walking, |d| d.child(div().flex_1().min_w(px(0.)).child(self.dropdown("assistant-threads", thread_label, thread_options, true, cx))))
-                    .when(!tabs && !walking, |d| d.child(button(walkthrough_label, false, cx).id("walkthrough-button")
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(AssistantPanelEvent::SwitchPanel))).test_support()))
                     .when(!walking && !fresh, |d| {
                         d.child(icon_button("assistant-new", "plus", "New thread", cx).on_click(cx.listener(|this, _, window, cx| {
                             this.resume = false;
@@ -1573,17 +1586,7 @@ impl Render for AssistantPanel {
                             this.focus_question(window, cx);
                         })).test_support())
                     })
-                    .child(
-                        if detached {
-                            icon_button("assistant-dock", "panel-right", "Dock", cx)
-                        } else {
-                            icon_button("assistant-detach", "picture-in-picture-2", "Pop out", cx)
-                        }
-                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(if detached { AssistantPanelEvent::Dock } else { AssistantPanelEvent::Detach })))
-                        .test_support(),
-                    )
-                    .when_some(delete_id, |d, id| d.child(icon_button("assistant-delete", "trash", "Delete thread", cx).on_click(cx.listener(move |this, _, _, cx| this.delete(id.clone(), cx))).test_support()))
-                    .when(!detached, |d| d.child(icon_button(if walking { "walkthrough-close" } else { "assistant-close" }, "close", "Close", cx).on_click(cx.listener(|_, _, _, cx| cx.emit(AssistantPanelEvent::Close))).test_support())),
+                    .when_some(delete_id, |d, id| d.child(icon_button("assistant-delete", "trash", "Delete thread", cx).on_click(cx.listener(move |this, _, _, cx| this.delete(id.clone(), cx))).test_support())),
             )
             .when(walking, |d| d.children(self.reload_advice(cx)).child(self.walk_controls(&opts, cx)))
             .child(
@@ -2004,7 +2007,7 @@ impl AssistantPanel {
         let row = div().flex().items_center().gap(u(8.)).text_size(u(12.));
         match &self.sign_in {
             None => row
-                .child(button(format!("Sign in to {} again", provider_name(provider)), true, cx).id("assistant-sign-in").on_click(cx.listener(move |this, _, _, cx| this.start_sign_in(provider, cx))))
+                .child(button(format!("Sign in to {} again", provider_name(provider)), true, cx).id("assistant-sign-in").on_click(cx.listener(move |this, _, _, cx| this.start_sign_in(provider, cx))).test_support())
                 .into_any_element(),
             Some(SignIn::Waiting(url)) => row
                 .child(if url.is_some() { "Finish signing in in your browser…" } else { "Starting sign-in…" })
@@ -2012,7 +2015,7 @@ impl AssistantPanel {
                 .into_any_element(),
             Some(SignIn::Done) => row
                 .child("Signed in.")
-                .child(button("Ask again", true, cx).id("assistant-ask-again").on_click(cx.listener(|this, _, _, cx| this.ask_again(cx))))
+                .child(button("Ask again", true, cx).id("assistant-ask-again").on_click(cx.listener(|this, _, _, cx| this.ask_again(cx))).test_support())
                 .into_any_element(),
             Some(SignIn::Failed(message)) => row
                 .child(div().text_color(p.del_fg).child(message.clone()))

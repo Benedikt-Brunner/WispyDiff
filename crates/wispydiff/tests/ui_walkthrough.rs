@@ -343,6 +343,11 @@ async fn prepare_all_keeps_overview_and_leaves_the_regular_assistant_free(cx: &m
     assert!(ui.shown(cx, "walkthrough-button").is_none());
     ui.focus_diff(cx);
     ui.keys(cx, "a");
+    ui.frame(cx);
+    let tab = ui.shown(cx, "assistant-tab").unwrap().bounds().center().y;
+    for id in ["walkthrough-button", "assistant-detach", "assistant-close"] {
+        assert!((ui.shown(cx, id).unwrap().bounds().center().y - tab).abs() < gpui_kit::px(1.), "{id} belongs on the tab row");
+    }
     click_element(&ui, cx, "walkthrough-button").await;
     click_element(&ui, cx, "walkthrough-prepare").await;
     ui.wait(cx, "two prepared chats and the planner", |cx| {
@@ -350,6 +355,11 @@ async fn prepare_all_keeps_overview_and_leaves_the_regular_assistant_free(cx: &m
         let p = panel.read(cx);
         p.threads.len() == 3 && p.threads.iter().any(|t| t.plan.is_some() && Some(&t.id) == p.active.as_ref())
     }).await;
+    ui.frame(cx);
+    assert!(ui.shown(cx, "walkthrough-prepare").is_none());
+    let pause = ui.shown(cx, "walkthrough-pause").unwrap().bounds().center().y;
+    assert!(pause > ui.shown(cx, "walkthrough-close").unwrap().bounds().center().y);
+    assert_eq!(pause, ui.shown(cx, "walkthrough-regenerate").unwrap().bounds().center().y);
     click_element(&ui, cx, "assistant-detach").await;
     ui.wait(cx, "walkthrough popped out", |cx| ui.session.read(cx).walkthrough.window.is_some()).await;
     ui.focus_diff(cx);

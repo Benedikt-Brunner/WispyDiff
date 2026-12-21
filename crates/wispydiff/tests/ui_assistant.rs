@@ -36,14 +36,6 @@ async fn open(ui: &Ui, cx: &mut TestAppContext) {
     })
     .await;
 }
-fn new_conversation(ui: &Ui, cx: &mut TestAppContext) {
-    // Anchored dropdown starts below the header label; first item center, measured in root.
-    let top = ui
-        .diff(cx)
-        .read_with(cx, |d, _| d.list.viewport_bounds().top());
-    ui.click(cx, point(px(1110.), top + px(18.)));
-    ui.click(cx, point(px(1110.), top + px(80.)));
-}
 fn latest_call(f: &Fixture) -> serde_json::Value {
     f.log()
         .into_iter()
@@ -227,10 +219,7 @@ async fn expired_signin_opens_browser_and_retries_with_full_context(cx: &mut Tes
     let error = thread.messages.last().unwrap();
     assert!(error.error && error.sign_in);
     assert!(error.text.contains("OAuth session expired"));
-    let top = ui
-        .diff(cx)
-        .read_with(cx, |d, _| d.list.viewport_bounds().top());
-    ui.click(cx, point(px(1180.), top + px(168.)));
+    click_element(&ui, cx, "assistant-sign-in");
     ui.wait(cx, "fake auth login", |_| {
         f.log()
             .iter()
@@ -245,8 +234,9 @@ async fn expired_signin_opens_browser_and_retries_with_full_context(cx: &mut Tes
     .await;
     let start = std::time::Instant::now();
     loop {
-        ui.click(cx, point(px(1160.), top + px(168.)));
-        if f.log().iter().filter(|l| l.get("prompt").is_some()).count() >= 2 {
+        ui.frame(cx);
+        if let Some(button) = ui.shown(cx, "assistant-ask-again") {
+            ui.click(cx, button.bounds().center());
             break;
         }
         assert!(start.elapsed() < TIMEOUT, "Ask again did not retry");
@@ -492,7 +482,8 @@ async fn new_conversation_starts_at_top_after_long_answer(cx: &mut TestAppContex
         &format!("say:{}", "A long answer.\\n\\n".repeat(150)),
     )
     .await;
-    new_conversation(&ui, cx);
+    click_element(&ui, cx, "assistant-threads");
+    ui.keys(cx, "up enter");
     ui.wait(cx, "new conversation selected", |cx| {
         panel(&ui, cx).read(cx).active.is_none()
     })
@@ -512,12 +503,10 @@ async fn new_conversation_starts_at_top_after_long_answer(cx: &mut TestAppContex
         // The conversation has started: the question box asks for a follow-up.
         .find(|s| s.label() == Some("Follow up… (↵ to send, ⇧↵ for a new line)"))
         .unwrap();
-    let top = ui
-        .diff(cx)
-        .read_with(cx, |d, _| d.list.viewport_bounds().top());
+    let header_bottom = ui.shown(cx, "assistant-threads").unwrap().bounds().bottom();
     // One 21px question line + its 20px padding, 8px message gap, 10px answer padding.
     assert!(
-        answer.bounds().top() - px(59.) >= top + px(43.),
+        answer.bounds().top() - px(59.) >= header_bottom + px(8.),
         "the first question is fully below the conversation header"
     );
     assert!(answer.bounds().bottom() < input.bounds().top());
@@ -1085,8 +1074,7 @@ async fn selected_lines_attach_to_the_next_question_in_any_conversation(cx: &mut
     click_element(&ui, cx, "assistant-new");
     assert_eq!(shown_thread(&ui, cx), None);
     assert_eq!(panel(&ui, cx).read_with(cx, |p, _| p.attached.len()), 2);
-    let top = ui.diff(cx).read_with(cx, |d, _| d.list.viewport_bounds().top());
-    ui.click(cx, point(px(1110.), top + px(18.)));
+    click_element(&ui, cx, "assistant-threads");
     ui.keys(cx, "down enter");
     ui.wait(cx, "first conversation picked", |cx| shown_thread(&ui, cx) == Some(first.id.clone())).await;
     assert_eq!(panel(&ui, cx).read_with(cx, |p, _| p.attached.len()), 2);
