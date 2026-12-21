@@ -2835,6 +2835,7 @@ impl Render for DiffViewer {
         }
         // Read before the list lays out: rows drawn inside it can't ask the list.
         self.frame_current = self.current();
+        self.follow_reading(cx);
         if let Some(name) = self.pending_mark.take() {
             crate::perf_marks::mark(&format!("{name}:rendered"));
             window.on_next_frame(move |_, _| crate::perf_marks::mark(&format!("{name}:first-visible")));

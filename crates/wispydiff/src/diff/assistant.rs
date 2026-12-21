@@ -108,7 +108,7 @@ pub enum AssistantPanelEvent {
     WalkLocation(wispy_core::assistant::WalkthroughLocation),
     SwitchPanel,
     DraftsChanged,
-    Resized,
+    ThreadsChanged,
     /// Move the panel into a window of its own / back into the diff's sidebar.
     Detach,
     Dock,
@@ -304,7 +304,7 @@ pub fn attach(viewer: &mut DiffViewer, window: &mut Window, cx: &mut Context<Dif
         AssistantPanelEvent::SwitchPanel => this.open_walkthrough(window, cx),
         AssistantPanelEvent::DraftsChanged => this.session.update(cx, |s, cx| s.refresh_drafts(cx)),
         // New threads: the gutter markers change.
-        AssistantPanelEvent::Resized => cx.notify(),
+        AssistantPanelEvent::ThreadsChanged => cx.notify(),
     });
     let shown = !detached(cx)
         && session.read(cx).assistant.open.contains(&repo)
@@ -706,7 +706,7 @@ impl AssistantPanel {
                 if std::mem::take(&mut this.resume) || gone {
                     this.follow_view(cx);
                 }
-                cx.emit(AssistantPanelEvent::Resized);
+                cx.emit(AssistantPanelEvent::ThreadsChanged);
                 cx.notify();
             });
         })
@@ -947,6 +947,7 @@ impl AssistantPanel {
                             this.active = Some(thread.id.clone());
                         }
                         this.reconcile_plan(&thread, cx);
+                        this.refresh_notes(&thread, cx);
                         this.threads.retain(|t| t.id != thread.id);
                         if !thread.agent_messages.is_empty() { this.sync_mail(cx); }
                         this.threads.push(thread);

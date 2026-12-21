@@ -562,18 +562,27 @@ impl<'a> ReviewTools<'a> {
         let Some(WalkthroughRole::Block { plan, index }) = &self.caller.walkthrough else {
             return Err("only a walkthrough block can call set_locations".into());
         };
-        let locations: Vec<WalkthroughLocation> = serde_json::from_value(args["locations"].clone())
-            .map_err(|_| "provide locations as an array of paths or ranges with path, side (LEFT or RIGHT), start_line and end_line")?;
+        let notes: Vec<crate::assistant::ReadingNote> = serde_json::from_value(args["notes"].clone())
+            .map_err(|_| "provide notes with title, context and locations")?;
+        if notes.len() > 5 { return Err("combine related notes or keep only the five most useful ones".into()); }
         let view = self.view()?;
         let changed = view.summary.files.iter().map(|f| (f.path.as_str(), f)).collect();
-        Self::validate_locations(&locations, &changed)?;
-        for stop in &locations {
-            if !plan.blocks[*index].files.iter().any(|anchor| anchor.covers(stop)) {
-                return Err(format!("outside your assignment: `{}`. Stay within an assigned path or range on the assigned side.", stop.path()));
+        let mut seen = HashSet::new();
+        for note in &notes {
+            if note.title.trim().is_empty() || note.title.chars().count() > 80 || note.context.trim().is_empty() || note.context.chars().count() > 500 {
+                return Err("give each note a short title (1–80 characters) and context (1–500 characters)".into());
+            }
+            if note.locations.len() > 6 { return Err("choose up to six representative locations per note".into()); }
+            Self::validate_locations(&note.locations, &changed)?;
+            for stop in &note.locations {
+                if !seen.insert(stop) { return Err("combine notes about the same location".into()); }
+                if !plan.blocks[*index].files.iter().any(|anchor| anchor.covers(stop)) {
+                    return Err(format!("outside your assignment: `{}`. Stay within an assigned path or range on the assigned side.", stop.path()));
+                }
             }
         }
-        self.service.publish_locations(&self.caller.id, locations).map_err(|e| e.to_string())?;
-        Ok("Block locations saved.".into())
+        self.service.publish_notes(&self.caller.id, notes).map_err(|e| e.to_string())?;
+        Ok("Context notes saved.".into())
     }
 
     fn set_plan(&self, args: &Value, propose: bool) -> Result<String, String> {
@@ -787,10 +796,18 @@ impl crate::mcp::Tools for ReviewTools<'_> {
             }] }
         });
         if matches!(self.caller.walkthrough, Some(WalkthroughRole::Block { .. })) {
+            let mut anchors = locations();
+            anchors["maxItems"] = json!(6);
             tools.push(Tool {
                 name: "set_locations",
-                description: "Replace this block's reading stops without scrolling the diff. Keep each stop inside one assigned file or range, on the assigned side.",
-                input_schema: json!({"type":"object", "properties":{"locations":locations()}, "required":["locations"]}),
+                description: "Replace this block's context notes in suggested reading order. Usually 1–3, at most 5. Send [] if the diff speaks for itself. Group locations that share a reason in one note, most useful jump first. Each must be inside an assigned file or range. Readers see the note while scrolling past any of its locations.",
+                input_schema: json!({"type":"object", "required":["notes"], "properties":{"notes":{
+                    "type":"array", "maxItems":5, "items":{"type":"object", "required":["title","context","locations"], "properties":{
+                        "title":{"type":"string","minLength":1,"maxLength":80,"description":"Name the constraint or dependency."},
+                        "context":{"type":"string","minLength":1,"maxLength":500,"description":"In one or two sentences, explain who relies on this or why this design is needed. Cite a real caller, test or requirement using Markdown. Label inferences. Skip descriptions of the visible code."},
+                        "locations":anchors
+                    }}
+                }}}),
             });
         }
         if matches!(self.caller.walkthrough, Some(WalkthroughRole::Planner)) {

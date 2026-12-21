@@ -56,7 +56,18 @@ def main(provider):
         })
         answer = "Plan ready."
     if question == "Review this block.":
-        Tools(provider, args).call("suggest_draft_comment", {
+        tools = Tools(provider, args)
+        match = re.search(r"reviewing walkthrough block (\d+): .*?Whole plan in reading order: (.*)", prompt)
+        files = json.loads(match[2])["blocks"][int(match[1]) - 1]["files"]
+        notes = [{"title": "Capacity includes reserved stock",
+                  "context": "The **pick list** reserves stock before checkout. [Issue #42](https://example.test/issues/42) counts those reservations against the bin limit.",
+                  "locations": files[:1] + files[2:3]}]
+        if len(files) > 1:
+            notes.append({"title": "Why equality matters",
+                          "context": "The import job fills a bin to its **exact limit** in a single batch. Rejecting equality would reject the last item.",
+                          "locations": files[1:2] + files[3:4]})
+        tools.call("set_locations", {"notes": notes})
+        tools.call("suggest_draft_comment", {
             "path": changed_files(prompt)[-1], "body": "Check this edge case.",
         })
         answer = "Review ready."

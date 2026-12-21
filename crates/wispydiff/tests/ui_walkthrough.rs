@@ -92,14 +92,14 @@ async fn reviewed_block_keeps_its_mark_when_new_evidence_arrives(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-async fn step_through_ranges_and_resume_at_the_last_location(cx: &mut TestAppContext) {
+async fn read_notes_in_any_order_and_resume_at_the_last_location(cx: &mut TestAppContext) {
     let f = Fixture::new();
     let ui = Ui::mount(cx, &f);
     ui.open(cx, 2).await;
     ui.focus_diff(cx);
     ui.keys(cx, "shift-w");
-    ui.wait(cx, "plan", |cx| {
-        ui.session.read(cx).walkthrough.current().is_some_and(|p| p.read(cx).threads.iter().any(|t| t.plan.is_some()))
+    ui.wait(cx, "first block prepared", |cx| {
+        ui.session.read(cx).walkthrough.current().is_some_and(|p| p.read(cx).threads.iter().any(|t| t.reading_notes.is_some()))
     }).await;
     ui.frame(cx);
     ui.keys(cx, "enter");
@@ -107,20 +107,48 @@ async fn step_through_ranges_and_resume_at_the_last_location(cx: &mut TestAppCon
     let first = diff.read_with(cx, |d, _| d.flash.unwrap());
     assert_eq!(first.file, 0);
     assert_eq!(first.to, first.from + 1);
+    assert!(ui.shown(cx, ("reading-note", 0usize)).is_some());
     ui.keys(cx, "alt-down");
     let next = diff.read_with(cx, |d, _| d.flash.unwrap());
     assert_eq!((next.file, next.from, next.to), (0, first.to, first.to));
+    assert!(ui.shown(cx, ("reading-note", 1usize)).is_some());
     click_element(&ui, cx, "location-previous").await;
     assert_eq!(diff.read_with(cx, |d, _| d.flash.unwrap().from), first.from);
-    click_element(&ui, cx, "location-next").await;
+    let at = ui.code_position(cx, 0, next.from, 1.);
+    ui.click(cx, at);
+    assert!(ui.shown(cx, ("reading-note", 1usize)).is_some(), "click picks the more specific range");
+    assert_eq!(diff.read_with(cx, |d, _| d.flash.unwrap().from), first.from, "reading never jumps");
     click_element(&ui, cx, "walkthrough-overview").await;
     click_element(&ui, cx, "walkthrough-block-0").await;
     assert_eq!(diff.read_with(cx, |d, _| d.flash.unwrap().from), next.from);
+
+    // The next two files belong to notes 0 and 1. The rest have no context.
+    let mut seen = vec![];
+    for _ in 0..35 {
+        let position = diff.read_with(cx, |d, _| d.list.viewport_bounds().center());
+        gpui_kit::VisualTestContext::from_window(ui.window, cx).simulate_event(gpui_kit::ScrollWheelEvent {
+            position,
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-150.))),
+            ..Default::default()
+        });
+        ui.frame(cx);
+        ui.frame(cx);
+        let visible = (0usize..2).find(|i| ui.shown(cx, ("reading-note", *i)).is_some());
+        if let Some(i) = visible {
+            if seen.last() != Some(&i) { seen.push(i); }
+        } else if seen.ends_with(&[0, 1]) { break; }
+    }
+    assert!(seen.ends_with(&[0, 1]), "context follows the visible files: {seen:?}");
+    assert!(ui.shown(cx, ("reading-note", 1usize)).is_none(), "unrelated code clears the note");
+    let top = diff.read_with(cx, |d, _| d.list.logical_scroll_top().item_ix);
+    ui.focus_diff(cx);
+    ui.keys(cx, "shift-w");
+    assert_eq!(diff.read_with(cx, |d, _| d.list.logical_scroll_top().item_ix), top, "focusing the block preserves the reading position");
     ui.close(cx).await;
 }
 
 #[gpui_kit::test]
-async fn block_publishes_stops_without_moving_the_reader(cx: &mut TestAppContext) {
+async fn block_groups_related_locations_without_moving_the_reader(cx: &mut TestAppContext) {
     use serde_json::json;
     let f = Fixture::new();
     let ui = Ui::mount(cx, &f);
@@ -134,15 +162,19 @@ async fn block_publishes_stops_without_moving_the_reader(cx: &mut TestAppContext
     let files = &plan.blocks[0].files;
     let mut narrower = json!(files[0]);
     narrower["end_line"] = narrower["start_line"].clone();
-    let stops = json!([files[1], narrower]);
+    let note = |locations: serde_json::Value| json!({"title":"Batch size", "context":"The importer relies on exact capacity.", "locations":locations});
+    let notes = json!([note(json!([files[1], narrower]))]);
     let calls = json!([
-        ["set_locations", {"locations": stops}],
-        ["set_locations", {"locations": [files[0].path()]}],
-        ["set_locations", {"locations": [files[0], plan.blocks[1].files[0]]}],
-        ["set_locations", {"locations": [files[0], files[0]]}],
-        ["set_locations", {"locations": []}]
+        ["set_locations", {"notes": notes}],
+        ["set_locations", {"notes": [note(json!([files[0].path()]))]}],
+        ["set_locations", {"notes": [note(json!([files[0], plan.blocks[1].files[0]]))]}],
+        ["set_locations", {"notes": [note(json!([files[0]])), note(json!([files[0]]))]}],
+        ["set_locations", {"notes": [note(json!([]))]}],
+        ["set_locations", {"notes": vec![note(json!([files[0]])); 6]}]
     ]);
-    click_element(&ui, cx, "walkthrough-location").await;
+    click_element(&ui, cx, "note-list").await;
+    let jump = ui.shown(cx, ("note-jump", 0usize)).unwrap();
+    ui.click(cx, jump.bounds().center());
     let diff = ui.diff(cx);
     let before = diff.read_with(cx, |d, _| d.flash.unwrap());
     cx.update_window(ui.window, |_, window, cx| {
@@ -150,17 +182,33 @@ async fn block_publishes_stops_without_moving_the_reader(cx: &mut TestAppContext
     }).unwrap();
     ui.input(cx, &format!("tools:{calls}"));
     ui.keys(cx, "enter");
-    ui.wait(cx, "stops published", |cx| panel.read(cx).threads.iter().any(|t| t.messages.len() == 4)).await;
+    ui.wait(cx, "notes published", |cx| panel.read(cx).threads.iter().any(|t| t.messages.len() == 4)).await;
     panel.read_with(cx, |p, _| {
         let block = p.threads.iter().find(|t| Some(&t.id) == p.active.as_ref()).unwrap();
-        assert_eq!(json!(block.locations), stops);
-        assert_eq!(block.messages[3].text.matches("set_locations: error:").count(), 4);
+        assert_eq!(json!(block.reading_notes), notes);
+        assert_eq!(block.messages[3].text.matches("set_locations: error:").count(), 5);
+        assert!(block.messages[3].text.contains("five most useful"));
     });
     assert!(diff.read_with(cx, |d, _| d.flash.is_none_or(|r| r == before)));
-    click_element(&ui, cx, "walkthrough-location").await;
+    ui.frame(cx);
+    assert!(ui.shown(cx, ("reading-note", 0usize)).is_some());
+    assert!(ui.shown(cx, "location-next").is_none());
+    let source = ui.shown(cx, ("note-source", 0usize)).unwrap();
+    ui.click(cx, source.bounds().center());
     assert_eq!(diff.read_with(cx, |d, _| d.flash.unwrap().from), before.to);
-    click_element(&ui, cx, "location-next").await;
+    let source = ui.shown(cx, ("note-source", 1usize)).unwrap();
+    ui.click(cx, source.bounds().center());
     assert_eq!(diff.read_with(cx, |d, _| d.flash.unwrap().to), before.from);
+
+    cx.update_window(ui.window, |_, window, cx| {
+        panel.update(cx, |p, cx| p.focus_question(window, cx));
+    }).unwrap();
+    ui.input(cx, r#"tools:[["set_locations", {"notes":[]}]]"#);
+    ui.keys(cx, "enter");
+    ui.wait(cx, "no extra context needed", |cx| panel.read(cx).threads.iter().any(|t| t.reading_notes.as_ref().is_some_and(Vec::is_empty))).await;
+    ui.frame(cx);
+    assert!(ui.shown(cx, "note-list").is_none());
+    assert!(ui.shown(cx, "get-notes").is_none());
     ui.close(cx).await;
 }
 

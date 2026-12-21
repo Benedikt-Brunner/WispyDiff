@@ -1,9 +1,10 @@
 //! A range's walkthrough uses the same streaming chat, model picker and review tools as Assistant.
+mod reading;
+
 use super::*;
 use gpui_kit::component::input::{self, Input, InputState};
 use wispy_core::assistant::{Impact, WalkthroughBlock, WalkthroughLocation, WalkthroughPlan, WalkthroughRole};
 use wispy_core::drafts::DraftStatus;
-use wispy_core::github::Side;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter { All, Remaining, Attention }
@@ -42,7 +43,7 @@ pub(super) struct Walk {
     query: String,
     filter: Filter,
     block_id: Option<String>,
-    location: usize,
+    reading: reading::Reading,
     scroll: gpui_kit::UniformListScrollHandle,
     reviewed: HashSet<String>,
     changed: HashSet<String>,
@@ -139,7 +140,7 @@ impl DiffViewer {
                     query: String::new(),
                     filter: Filter::All,
                     block_id: None,
-                    location: 0,
+                    reading: Default::default(),
                     scroll: gpui_kit::UniformListScrollHandle::new(),
                     reviewed: HashSet::new(),
                     changed: HashSet::new(),
@@ -226,7 +227,7 @@ impl DiffViewer {
                 }
                 AssistantPanelEvent::SwitchPanel => this.open_assistant(None, window, cx),
                 AssistantPanelEvent::DraftsChanged => this.session.update(cx, |s, cx| s.refresh_drafts(cx)),
-                AssistantPanelEvent::Resized => {}
+                AssistantPanelEvent::ThreadsChanged => {}
             }
             cx.notify();
         }));
@@ -238,16 +239,17 @@ impl DiffViewer {
         });
         let detached = settings::pref(cx, PLACEMENT, &["sidebar", "window"], "sidebar") == "window";
         let lines = start.then(|| self.selection_context(cx)).flatten();
+        let already_open = self.assistant.as_ref() == Some(&panel) || self.s(cx).walkthrough.window.is_some();
         panel.update(cx, |p, cx| {
             if let Some(lines) = lines {
                 if !p.attached.iter().any(|(s, _)| *s == lines.0) { p.attached.push(lines); }
             }
-            if start {
-                p.start_walk(cx);
+            if start { p.start_walk(cx); }
+            if start && !already_open {
                 if let Some(WalkthroughRole::Block { index, plan }) = p.walk.as_ref().map(|w| &w.role) {
                     let block = &plan.blocks[*index];
                     cx.emit(AssistantPanelEvent::ScopeBlock(Some(scope(block))));
-                    p.step_location(0, cx);
+                    p.resume_reading(cx);
                 }
             }
             if !detached {
@@ -573,7 +575,8 @@ impl AssistantPanel {
         matches!(self.walk.as_ref().map(|w| &w.role), Some(WalkthroughRole::Block { .. }))
     }
 
-    fn leave_block(&mut self) {
+    fn leave_block(&mut self, cx: &App) {
+        self.remember_note(cx);
         if let Some(pending) = self.pending.take() {
             let block = self.walk_agent().expect("started walkthrough agent").to_owned();
             self.walk.as_mut().unwrap().background.insert(block, pending);
@@ -581,7 +584,7 @@ impl AssistantPanel {
     }
 
     pub(super) fn walk_overview(&mut self, cx: &mut Context<Self>) {
-        self.leave_block();
+        self.leave_block(cx);
         let Some(planner) = self.planner() else { return };
         let id = planner.id.clone();
         settings::set(cx, &format!("walkthrough.{id}.block"), None::<usize>);
@@ -682,44 +685,20 @@ impl AssistantPanel {
         if !start && id.is_none() { return; }
         cx.emit(AssistantPanelEvent::ScopeBlock(Some(scope(block))));
         let key = format!("walkthrough.{}", planner.id);
-        let location = settings::get::<usize>(cx, &format!("walkthrough.{block_id}.location")).unwrap_or(0);
-        self.leave_block();
+        self.leave_block(cx);
         let walk = self.walk.as_mut().unwrap();
         if start { settings::set(cx, &format!("{key}.block"), &block_id); }
         if walk.opened.insert(block_id.clone()) { settings::set(cx, &format!("{key}.opened"), &walk.opened); }
         walk.queue.retain(|i| *i != index);
         walk.selected = index;
         walk.block_id = Some(block_id.clone());
-        walk.location = location;
+        walk.reading = Default::default();
         walk.role = role;
         self.pending = walk.background.remove(&block_id);
         self.show_thread(id, cx);
-        self.step_location(0, cx);
+        self.resume_reading(cx);
         if self.active.is_none() && self.pending.is_none() { self.begin_review("Review this block.", cx); }
         if start { self.prepare_ahead(index + 1, cx); }
-    }
-
-    // A completed analysis can replace or shorten the stop list. Only an explicit
-    // navigation action emits a jump; rendering just reads the current stops.
-    fn stops<'a>(&'a self, block: &'a WalkthroughBlock) -> (&'a [WalkthroughLocation], usize) {
-        let walk = self.walk.as_ref().unwrap();
-        let locations = self.threads.iter().find(|t| Some(&t.id) == walk.block_id.as_ref() && !t.locations.is_empty())
-            .map_or(&block.files, |t| &t.locations);
-        (locations, walk.location.min(locations.len() - 1))
-    }
-
-    pub(super) fn step_location(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let WalkthroughRole::Block { plan, index } = &self.walk.as_ref().unwrap().role else { return };
-        let (locations, current) = self.stops(&plan.blocks[*index]);
-        let Some(next) = current.checked_add_signed(delta) else { return };
-        let Some(location) = locations.get(next) else { return };
-        cx.emit(AssistantPanelEvent::WalkLocation(location.clone()));
-        self.walk.as_mut().unwrap().location = next;
-        if delta != 0 {
-            let id = self.walk_agent().unwrap();
-            settings::set(cx, &format!("walkthrough.{id}.location"), next);
-        }
-        cx.notify();
     }
 
     pub(super) fn finish_block(&mut self, skip: bool, advance: bool, cx: &mut Context<Self>) {
@@ -831,17 +810,6 @@ impl AssistantPanel {
                 .on_click(cx.listener(move |this, _, _, cx| this.walk_block(i, true, cx))).test_support()));
         if let WalkthroughRole::Block { plan, index } = &walk.role {
             let block = &plan.blocks[*index];
-            let (locations, current) = self.stops(block);
-            let location = &locations[current];
-            let name = location.path().rsplit('/').next().unwrap();
-            let label = match location {
-                WalkthroughLocation::File(_) => name.to_string(),
-                WalkthroughLocation::Lines { side, start_line, end_line, .. } => {
-                    let version = if *side == Side::Left { "base" } else { "head" };
-                    let end = if start_line == end_line { String::new() } else { format!("–{end_line}") };
-                    format!("{name}:{start_line}{end} · {version}")
-                }
-            };
             return section.child(div().font_weight(FontWeight::SEMIBOLD).child(preview(&block.title)))
                 .when_some(self.block_thread(*index).filter(|t| self.new_finding(t, cx)), |d, t| {
                     let key = format!("walkthrough.{}.seen", t.id);
@@ -852,15 +820,7 @@ impl AssistantPanel {
                 .child(div().id("block-description").max_h(u(160.)).overflow_y_scroll()
                     .when_some(self.block_thread(*index).and_then(assessment_label), |d, text| d.child(div().text_size(u(12.)).text_color(p.accent).child(text)))
                     .child(crate::markdown::markdown("block-scope", &block.description, false, opts)))
-                .child(div().flex().items_center().gap(u(6.)).text_size(u(12.))
-                    .child(div().text_color(p.fg_muted).child(format!("{} / {}", current + 1, locations.len())))
-                    .child(div().id("walkthrough-location").flex_1().min_w(px(0.)).text_ellipsis().cursor_pointer().text_color(p.accent)
-                        .child(label).on_click(cx.listener(|this, _, _, cx| this.step_location(0, cx))).test_support())
-                    .children([("location-previous", "↑", -1), ("location-next", "↓", 1)].into_iter().map(|(id, arrow, delta)| {
-                        let enabled = current.checked_add_signed(delta).is_some_and(|i| i < locations.len());
-                        button(arrow, false, cx).id(id).when(!enabled, |d| d.opacity(0.4).cursor_default())
-                            .when(enabled, |d| d.on_click(cx.listener(move |this, _, _, cx| this.step_location(delta, cx)))).test_support()
-                    })))
+                .children(self.context_notes(opts, cx))
                 .when(!self.planner().is_some_and(|t| t.block_ids.get(*index) == walk.block_id.as_ref()), |d| d.child("Block replaced · See all blocks for the updated plan"))
                 .when(self.pending.is_none() && self.planner().is_some_and(|t| t.block_ids.get(*index) == walk.block_id.as_ref()), |d| d.child(div().flex().flex_wrap().gap(u(6.))
                     .child(button("Reviewed & next", true, cx).id("walkthrough-reviewed").on_click(cx.listener(|this, _, _, cx| this.finish_block(false, true, cx))).test_support())

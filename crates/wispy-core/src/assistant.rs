@@ -849,6 +849,14 @@ pub struct WalkthroughBlock {
     pub files: Vec<WalkthroughLocation>,
 }
 
+/// One non-local fact can matter at several places in the diff.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReadingNote {
+    pub title: String,
+    pub context: String,
+    pub locations: Vec<WalkthroughLocation>,
+}
+
 /// Plain paths keep existing whole-file plans readable.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -896,9 +904,9 @@ impl WalkthroughRole {
             Self::Block { plan, index } => {
                 let block = plan.blocks.get(*index).ok_or_else(|| crate::Error::Assistant("no such walkthrough block".into()))?;
                 Ok(format!("You are reviewing walkthrough block {}: {}. Whole plan in reading order: {}\n\
-                    Review your assigned files with `file_diff`. Call `set_locations` with the ranges that support your explanation, in reading order. Link production locations first; group tests separately unless central. \
+                    Review the full assignment with `file_diff`. Trace real callers, downstream consumers, tests and constraints beyond the diff. Use `set_locations` for the few facts a reader cannot see in the code itself. \
                     Check `list_findings` and existing drafts before commenting. Record new evidence with `update_finding`, linking the comment ref or proposal ID. Do not repeat dismissed feedback without new evidence. \
-                    Explain the gap, then the mechanism including removed safeguards in at most 200 words. Follow with numbered observations, precise references, evidence and recommendations. \
+                    In chat, lead with why the change matters to those callers or which constraint explains the design. Skip code narration. Cite evidence and distinguish inferred intent from documented reasons. Follow with numbered findings and recommendations if any. \
                     Verify against primary sources and reachable paths. Distinguish introduced problems, widened exposure, pre-existing issues, mitigations and cleared suspicions.",
                     index + 1, block.title, serde_json::to_string(plan).expect("serializable walkthrough plan")))
             }
@@ -955,9 +963,11 @@ pub struct Thread {
     /// Newly added paths the planner may distribute without regrouping existing work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reload_scope: Option<Vec<String>>,
-    /// Ordered stops published by this block, independent of the planner's assignment.
+    /// Pre-note walkthroughs can still resume at the saved anchor until notes are generated.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locations: Vec<WalkthroughLocation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading_notes: Option<Vec<ReadingNote>>,
     /// Latest validated plan published by this planner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<WalkthroughPlan>,

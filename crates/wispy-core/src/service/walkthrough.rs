@@ -79,10 +79,11 @@ impl PrService {
         Ok(Some(versions))
     }
 
-    pub(crate) fn publish_locations(&self, id: &str, locations: Vec<WalkthroughLocation>) -> Result<()> {
+    pub(crate) fn publish_notes(&self, id: &str, notes: Vec<crate::assistant::ReadingNote>) -> Result<()> {
         let mut active = self.active_agents.lock().unwrap_or_else(|p| p.into_inner());
         let block = active.get_mut(id).ok_or_else(|| Error::Assistant("turn over".into()))?;
-        block.locations = locations;
+        block.locations.clear();
+        block.reading_notes = Some(notes);
         Ok(())
     }
 
@@ -146,7 +147,10 @@ impl PrService {
             for t in &mut threads {
                 if t.id != *id {
                     let Some(index) = ids.iter().position(|i| i == &t.id) else { continue };
-                    if changed.contains(&t.id) { t.locations.clear(); }
+                    if changed.contains(&t.id) {
+                        t.locations.clear();
+                        t.reading_notes = None;
+                    }
                     t.walkthrough = Some(WalkthroughRole::Block { plan: plan.clone(), index });
                 }
                 t.previous_head = t.walkthrough_head.replace(head.clone());

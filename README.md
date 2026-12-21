@@ -59,10 +59,18 @@ or `~/.local/share/WispyDiff` (Linux) and never touches your working copies.
 Choose **Walkthrough** in Assistant or press `Shift-W`. The planner groups the selected PRs by
 change. The first block starts in the background. Open any block to review it and prepare the
 next one. **All blocks** returns to the overview without stopping a running review. **Pause agents**
-holds new background work. A new commit stays outside your review until you choose **Load latest**.
+holds new background work.
+
+Scroll through the diff in any order. **Context** follows the visible code and shows what relies on
+it or why a design choice matters. Click a line to focus on that spot. Expand **Context** to see the
+agent's suggested order, or use `Alt-↓` / `Alt-↑` in the panel to jump between notes. You can mark
+a block reviewed without visiting any notes. In older blocks, choose **Get context notes** to ask
+the agent for them.
+
+A new commit stays outside your review until you choose **Load latest**.
 After loading, the planner checks for indirect effects and assigns related new files to existing
-blocks. Other additions stay in **New files**. Affected blocks show **Changed**. Their agents
-revisit findings and drafts automatically if started, otherwise when you first prepare the block.
+blocks. Other additions stay in **New files**. Affected agents reassess findings and drafts.
+Feedback-only fixes and mechanical changes keep your review mark. Significant changes reopen the block.
 
 Both panels write local drafts and can suggest comments. Select a chat action to see the comment
 in the diff. Only accepted suggestions become drafts. The submit sheet never sends pending proposals.

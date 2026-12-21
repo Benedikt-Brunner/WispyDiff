@@ -1241,6 +1241,7 @@ impl PrService {
                     changed_blocks: Vec::new(),
                     reload_scope: None,
                     locations: Vec::new(),
+                    reading_notes: None,
                     walkthrough: role,
                     plan: None,
                     plan_change: None,
