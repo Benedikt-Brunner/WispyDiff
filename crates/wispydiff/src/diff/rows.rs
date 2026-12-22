@@ -14,7 +14,7 @@ use wispy_core::split::{SplitRow, FILLER};
 
 use super::layout::{Item, Mode};
 use super::selection::{Point as SelPoint, Side as SelSide, TextSelection};
-use super::{seg_text, u_px, CommentMark, DiffViewer, GapExpand, GutterEvent, UnifiedRow};
+use super::{seg_text, u_px, CommentMark, DiffViewer, GapExpand, GutterEvent, PendingMark, UnifiedRow};
 use crate::logic::gaps::{hidden_lines, GAP_STEP};
 use crate::text::{code_line, highlight_bytes, original_byte};
 use crate::theme::Palette;
@@ -58,6 +58,16 @@ pub fn comment_icon(settled: bool, color: Hsla, cut: Hsla) -> impl IntoElement {
         .flex_none()
         .child(crate::ui::icon("comment", 12., color))
         .when(settled, |d| d.child(crate::ui::icon("check", 12., cut).absolute().top_0().left_0()))
+}
+
+/// The reviewer's own comments that aren't on GitHub yet: a bubble with dots (drafts) or a hollow
+/// one (suggestions not accepted yet). Shapes, not colours, tell them apart (E-Ink).
+pub fn pending_icon(mark: PendingMark, color: Hsla) -> gpui_kit::Svg {
+    let name = match mark {
+        PendingMark::Draft => "comment-draft",
+        PendingMark::Suggested => "comment-suggested",
+    };
+    crate::ui::icon(name, 12., color)
 }
 
 /// The colour of a file's status letter (added, deleted, renamed or copied).
@@ -152,9 +162,9 @@ impl DiffViewer {
             (None, Default::default())
         };
         let count = |k: &str| tally.get(k).copied().unwrap_or(0);
-        let mut settled: Vec<(String, usize)> = tally.iter().filter(|(k, _)| *k != "open" && *k != "draft").map(|(k, v)| (k.clone(), *v)).collect();
+        let mut settled: Vec<(String, usize)> = tally.iter().filter(|(k, _)| !matches!(k.as_str(), "open" | "draft" | "suggested")).map(|(k, v)| (k.clone(), *v)).collect();
         settled.sort();
-        let (open, drafts) = (count("open"), count("draft"));
+        let (open, drafts, suggested) = (count("open"), count("draft"), count("suggested"));
         let key = if why.as_deref() == Some("viewed") { "v" } else { "e" };
         let path = summary.path.clone();
         div()
@@ -216,7 +226,8 @@ impl DiffViewer {
                         .children(settled.into_iter().map(|(reason, n)| {
                             div().flex().items_center().gap(u(4.)).child(comment_icon(true, p.fg_muted, p.file_bg)).child(format!("{n} {}", reason.to_lowercase()))
                         }))
-                        .when(drafts > 0, |d| d.child(format!("{drafts} draft{}", if drafts == 1 { "" } else { "s" }))),
+                        .when(drafts > 0, |d| d.child(pending_icon(PendingMark::Draft, p.accent)).child(format!("{drafts} draft{}", if drafts == 1 { "" } else { "s" })))
+                        .when(suggested > 0, |d| d.child(pending_icon(PendingMark::Suggested, p.accent)).child(format!("{suggested} suggested"))),
                 )
             })
             .child(div().flex_1())
@@ -360,6 +371,7 @@ impl DiffViewer {
         let attributed = self.prs.len() > 1 && row.a.is_some();
         let marker = self.assistant_marker(&summary.path, row.n, cx);
         let mark = self.marks.get(&(row_index, false)).cloned();
+        let pending = self.pending_marks.get(&(row_index, false)).copied();
         let number = |n: Option<u32>| div().w(gutter).flex_none().pr(u(6.)).flex().justify_end().children(n.map(|n| n.to_string()));
         let weak = cx.entity().downgrade();
         let gutter_bg = if selected { blend(gutter_bg, p.accent, 0.12) } else { gutter_bg };
@@ -374,7 +386,8 @@ impl DiffViewer {
             .child(div().w(u(3.)).flex_none().when_some(row.a.filter(|_| attributed), |d, a| d.bg(p.pr(a))))
             .child(number(row.o))
             .child(number(row.n))
-            // Hovering the row shows "+" (comment here) in place of the sign.
+            // Hovering the row shows "+" (comment here) in place of the sign, or of the icon that
+            // takes the sign's place on a line with drafts or suggestions.
             .child(if self.row_referenced(file, Mode::Unified, offset, None) {
                 div().w(u(13.)).h(u(ROW)).flex_none().child(add_sign_shown(p))
             } else {
@@ -383,7 +396,10 @@ impl DiffViewer {
                     .w(u(13.))
                     .h(u(ROW))
                     .flex_none()
-                    .child(div().group_hover("diff-row", |s| s.invisible()).child(sign))
+                    .child(match pending {
+                        Some(mark) => pending_sign(mark, p, "diff-row"),
+                        None => div().group_hover("diff-row", |s| s.invisible()).child(sign),
+                    })
                     .child(add_sign_in(p, "diff-row").absolute().top_0().left_0().size_full())
             })
             .children(marker.map(|id| self.assistant_mark(id, cx)))
@@ -502,6 +518,7 @@ impl DiffViewer {
         let filler = kind == FILLER;
         let attributed = self.prs.len() > 1 && pr.is_some();
         let mark = self.marks.get(&(row_index, new_side)).cloned();
+        let pending = self.pending_marks.get(&(row_index, new_side)).copied();
         let weak = cx.entity().downgrade();
         let side = if new_side { SelSide::New } else { SelSide::Old };
         let mut gutter_el = div()
@@ -521,10 +538,12 @@ impl DiffViewer {
                     .flex()
                     .justify_end()
                     .children(number.map(|n| n.to_string()))
-                    // Hovering the half shows "+" (comment here) after the number.
+                    // Hovering the half shows "+" (comment here) after the number, where a line with
+                    // drafts or suggestions has their icon.
                     .when(!filler, |d| {
                         let shown = self.row_referenced(file, Mode::Split, offset, Some(new_side));
                         d.child(if shown { add_sign_shown(p) } else { add_sign_in(p, "diff-half") }.pl(u(2.)))
+                            .when_some(pending.filter(|_| !shown), |d, mark| d.child(pending_sign(mark, p, "diff-half").absolute().top_0().right(u(2.))))
                     }),
             )
             .children(marker.map(|id| self.assistant_mark(id, cx)))
@@ -939,6 +958,11 @@ fn starts_run(row: &Row, previous: Option<&Row>) -> bool {
 /// The "+" on a row a comment is about.
 fn add_sign_shown(p: &Palette) -> gpui_kit::Div {
     div().font_weight(gpui_kit::FontWeight::BOLD).text_color(p.accent).child("+")
+}
+
+/// A line's draft or suggestion icon, giving way to the "+" while `group` is hovered.
+fn pending_sign(mark: PendingMark, p: &Palette, group: &'static str) -> gpui_kit::Div {
+    div().h(u(ROW)).flex().items_center().group_hover(group, |s| s.invisible()).child(pending_icon(mark, p.accent))
 }
 
 /// A "+" (comment here) shown only while `group` (the row, or a side-by-side half) is hovered.
