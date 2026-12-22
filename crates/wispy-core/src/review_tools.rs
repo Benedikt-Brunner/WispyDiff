@@ -1,9 +1,10 @@
 //! The tools the assistant works on the review's drafts with, served to its CLI over MCP during
 //! a turn: show a changed file's diff (in the range or any PR of the stack), list what a PR
-//! changed, add a draft comment on head lines, list the drafts by ref, edit or delete one; wait
-//! for another repository's checkout, or ask the reviewer to let it read one.
+//! changed, read a PR's or an issue's description and comments, add a draft comment on head lines,
+//! list the drafts by ref, edit or delete one; wait for another repository's checkout, or ask the reviewer to let it read one.
 
 mod agents;
+mod discussions;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -655,6 +656,7 @@ impl crate::mcp::Tools for ReviewTools<'_> {
                 }),
             },
         ];
+        tools.extend(Self::discussion_tools());
         if let Some(contexts) = &self.contexts {
             if !lock(&contexts.entries).is_empty() {
                 tools.push(Tool {
@@ -698,6 +700,8 @@ impl crate::mcp::Tools for ReviewTools<'_> {
             "pr_files" => self.pr_files(args),
             "add_draft_comment" => self.add(CommentAction::Add, args),
             "suggest_draft_comment" => self.add(CommentAction::Suggest, args),
+            "read_pull_request" => self.read_discussion("pr", args),
+            "read_issue" => self.read_discussion("issue", args),
             "list_review_threads" => self.list_review_threads(),
             "resolve_thread" => self.resolve(CommentAction::Resolve, args),
             "suggest_resolution" => self.resolve(CommentAction::SuggestResolve, args),

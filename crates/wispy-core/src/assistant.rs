@@ -513,6 +513,8 @@ pub fn first_prompt(context: &Context, lines: &[Selection], question: &str) -> S
          and questions for the author, use `suggest_draft_comment` for the reviewer to accept or dismiss. Investigate \
          the reviewer's questions; they aren't consent to comment. Put each comment on the PR where it fits best: \
          the one that introduced the code, even outside the PRs in view. Nothing reaches GitHub until the reviewer submits the review.\n\n\
+         Learn what a PR is meant to do from its description and comments with `read_pull_request`, and from the issues it closes or \
+         mentions with `read_issue`, whenever the intent matters to your answer.\n\n\
          Use `list_review_threads` to check existing GitHub feedback relevant to your review. Read the replies and verify the current code. \
          If the entire concern is fixed, queue `resolve_thread`. If it looks fixed but you can't confirm it, use `suggest_resolution` \
          with one sentence explaining what remains uncertain. Leave unaddressed or partially addressed threads alone. An outdated anchor alone is not evidence of a fix.\n\n\

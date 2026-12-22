@@ -531,6 +531,11 @@ impl PrService {
         Ok(login)
     }
 
+    /// An issue or PR with its comments, straight from GitHub. Blocking, for the assistant's tools.
+    pub(crate) fn discussion(&self, id: &crate::pr_ref::PrRef) -> Result<crate::discussion::Discussion> {
+        self.github.blocking(async |github| github.discussion(id).await)
+    }
+
     /// The signed-in user's login as last asked of GitHub (this run or an earlier one), without
     /// asking it.
     pub fn known_viewer(&self) -> Option<String> {
