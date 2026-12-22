@@ -1,14 +1,14 @@
 //! Ports comments.e2e.ts against the production Root → WispyApp → DiffViewer.
 mod comments_support;
 use comments_support::*;
-use gpui_kit::test::TestAppContextExt;
+use gpui_kit::test::{TestAppContextExt, TestWindowExt};
 use gpui_kit::{
     point, px, AppContext, Entity, ListOffset, MouseButton, TestAppContext, VisualTestContext,
 };
 use wispy_core::model::row_kind;
 use wispydiff::{
     backend::Backend,
-    diff::{CommentKind, DiffViewer, UnifiedRow},
+    diff::{CommentKind, DiffViewer, PendingMark, UnifiedRow},
     logic::layout::Mode,
 };
 
@@ -148,6 +148,49 @@ async fn drafts_changed_line_from_real_gutter(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn a_draft_marks_its_line_and_its_file(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let backend = Backend::with_github(
+        fixture.data.path().into(),
+        fixture.api(),
+        "fixture-token".into(),
+    );
+    let ui = Ui::new(backend.clone(), cx);
+    let diff = ui.open(cx, 2).await;
+    let (file, offset, _) = diff.read_with(cx, |d, _| added(d, 0));
+    draft(&ui, &diff, "Why this threshold?", cx).await;
+    ui.wait(cx, |cx| !diff.read(cx).pending_marks.is_empty()).await;
+    diff.read_with(cx, |d, _| {
+        let row = d.segment(file).start + offset;
+        assert_eq!(d.pending_marks.len(), 1);
+        assert_eq!(d.pending_marks[&(row, false)], PendingMark::Draft);
+        assert_eq!(d.tallies[&file]["draft"], 1);
+    });
+    // Side by side, the new side's gutter has it.
+    diff.update(cx, |d, cx| d.go_to_file(file, true, cx));
+    ui.press(cx, "s");
+    ui.wait(cx, |cx| {
+        let d = diff.read(cx);
+        d.segment(file).mode == Mode::Split
+            && d.pending_marks.iter().map(|((_, right), m)| (*right, *m)).eq([(true, PendingMark::Draft)])
+    })
+    .await;
+    // Collapsed, the file still counts it.
+    ui.press(cx, "e");
+    diff.read_with(cx, |d, _| {
+        assert_eq!(d.segment(file).mode, Mode::Collapsed);
+        assert!(d.pending_marks.is_empty());
+        assert_eq!(d.tallies[&file]["draft"], 1);
+    });
+    let id = ui.session.read_with(cx, |s, _| s.drafts[0].draft.id.clone());
+    diff.update(cx, |d, cx| d.delete_draft(id, cx));
+    ui.wait(cx, |cx| !diff.read(cx).tallies.get(&file).is_some_and(|t| t.contains_key("draft"))).await;
+    drop(diff);
+    drop(backend);
+    ui.close(cx).await;
+}
+
+#[gpui_kit::test]
 async fn hides_individual_threads_and_toggles_pr_threads_with_h(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let backend = Backend::with_github(
@@ -184,6 +227,41 @@ async fn hides_individual_threads_and_toggles_pr_threads_with_h(cx: &mut TestApp
             .iter()
             .any(|i| i.key == format!("thread:{id}")))
     });
+    // Its icon takes the sign's place in the gutter, in both modes, so the code stays where it is.
+    for split in [false, true] {
+        if split {
+            let file = diff.read_with(cx, |d, _| {
+                let row = d.marks.keys().next().unwrap().0;
+                d.built.segment_at(row).unwrap().file
+            });
+            diff.update(cx, |d, cx| d.go_to_file(file, true, cx));
+            ui.press(cx, "s");
+            ui.wait(cx, |cx| {
+                let d = diff.read(cx);
+                d.segment(file).mode == Mode::Split && !d.marks.is_empty()
+            })
+            .await;
+        }
+        let (row, right) = diff.read_with(cx, |d, _| *d.marks.keys().next().unwrap());
+        reveal(&ui, &diff, row, cx);
+        ui.frame(cx);
+        let name = if split { ("half-mark", row as usize * 2 + right as usize) } else { ("mark", row as usize) };
+        let icon = cx
+            .update_window(ui.window, |_, window, _| window.try_find(name).map(|e| e.bounds()))
+            .unwrap()
+            .expect("the hidden thread's icon is drawn");
+        let (left, gutter) = diff.read_with(cx, |d, cx| {
+            let bounds = d.list.bounds_for_item(d.built.item_of_row(row)).unwrap();
+            // The card's indent: both number columns and 24 px, 8 more than the unified gutter.
+            let unified = d.comment_card_indent(cx) - px(8.);
+            if split {
+                (bounds.left() + bounds.size.width / 2., (unified - px(16.)) / 2. + px(17.))
+            } else {
+                (bounds.left(), unified)
+            }
+        });
+        assert!(icon.right() <= left + gutter + px(0.5), "split {split}: {icon:?} within {gutter:?} of {left:?}");
+    }
     diff.update(cx, |d, cx| d.show_threads(&[id.clone()], cx));
     ui.wait(cx, |cx| diff.read(cx).marks.is_empty()).await;
     ui.press(cx, "h");
@@ -508,6 +586,14 @@ async fn reply_and_resolve(ui: &Ui, diff: &Entity<DiffViewer>, cx: &mut TestAppC
             .id
             .clone()
     });
+    let drafts_beside_threads = |d: &DiffViewer| -> usize {
+        d.tallies
+            .values()
+            .filter(|t| t.contains_key("open"))
+            .filter_map(|t| t.get("draft"))
+            .sum()
+    };
+    let before = diff.read_with(cx, |d, _| drafts_beside_threads(d));
     let b = thread_bounds(ui, diff, &id, cx);
     let indent = diff.read_with(cx, |d, cx| d.comment_card_indent(cx));
     click(
@@ -527,6 +613,9 @@ async fn reply_and_resolve(ui: &Ui, diff: &Entity<DiffViewer>, cx: &mut TestAppC
             .any(|d| d.draft.kind == wispy_core::drafts::DraftKind::Reply)
     })
     .await;
+    // The file counts the queued reply next to the open thread it answers.
+    ui.wait(cx, |cx| drafts_beside_threads(diff.read(cx)) == before + 1)
+        .await;
     let b = thread_bounds(ui, diff, &id, cx);
     let indent = diff.read_with(cx, |d, cx| d.comment_card_indent(cx));
     click(

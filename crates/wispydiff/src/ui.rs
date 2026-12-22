@@ -383,6 +383,8 @@ impl AssetSource for Assets {
             "wispy/mark.svg" => Some(Cow::Borrowed(include_bytes!("../../../assets/logo/mark.svg"))),
             "wispy/wordmark.svg" => Some(Cow::Borrowed(include_bytes!("../../../assets/logo/wordmark.svg"))),
             "wispy/comment.svg" => Some(Cow::Borrowed(include_bytes!("../../../assets/ui/comment.svg"))),
+            "wispy/comment-draft.svg" => Some(Cow::Borrowed(include_bytes!("../../../assets/ui/comment-draft.svg"))),
+            "wispy/comment-suggested.svg" => Some(Cow::Borrowed(include_bytes!("../../../assets/ui/comment-suggested.svg"))),
             "wispy/check.svg" => Some(Cow::Borrowed(include_bytes!("../../../assets/ui/check.svg"))),
             "wispy/list.svg" => Some(Cow::Borrowed(include_bytes!("../../../assets/ui/list.svg"))),
             "wispy/tree.svg" => Some(Cow::Borrowed(include_bytes!("../../../assets/ui/tree.svg"))),

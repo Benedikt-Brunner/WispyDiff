@@ -13,6 +13,10 @@ impl assistant::AssistantPanel {
     pub fn testing_pending_text(&self) -> Option<&str> {
         self.pending.as_ref().map(|p| p.text.as_str())
     }
+    /// A Claude model's name in the picker.
+    pub fn testing_claude_label(&self, model: &str) -> String {
+        self.claude_label(model)
+    }
     /// The other repository the assistant waits for, while it waits.
     pub fn testing_waiting(&self) -> Option<&str> {
         self.pending.as_ref().and_then(|p| p.waiting.as_deref())

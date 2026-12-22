@@ -10,8 +10,8 @@ use gpui_kit::{
 };
 
 use super::layout::Mode;
-use super::rows::{comment_icon, status_color, status_letter};
-use super::{menu_extensions, DiffViewer, FileFilter};
+use super::rows::{comment_icon, pending_icon, status_color, status_letter};
+use super::{menu_extensions, DiffViewer, FileFilter, PendingMark};
 use crate::logic::file_tree::{ancestors, build_tree, tree_rows, TreeNode};
 use crate::settings;
 use crate::ui::{palette, u};
@@ -336,7 +336,12 @@ impl DiffViewer {
                     let f = &self.view.summary.files[i];
                     let viewed = self.session.read(cx).is_viewed(&f.content_key);
                     let collapsed = self.built.segments.get(i).is_some_and(|s| s.mode == Mode::Collapsed);
-                    let threads = self.tallies.get(&i).and_then(|t| t.get("open")).copied().unwrap_or(0);
+                    let count = |k: &str| self.tallies.get(&i).and_then(|t| t.get(k)).copied().unwrap_or(0);
+                    let comments = [
+                        ("threads", count("open"), "open thread", comment_icon(false, p.accent, p.bg_sidebar).into_any_element()),
+                        ("drafts", count("draft"), "draft", pending_icon(PendingMark::Draft, p.accent).into_any_element()),
+                        ("suggested", count("suggested"), "suggested comment", pending_icon(PendingMark::Suggested, p.accent).into_any_element()),
+                    ];
                     let (dir, name) = match f.path.rfind('/') {
                         Some(at) => (f.path[..=at].to_string(), f.path[at + 1..].to_string()),
                         None => (String::new(), f.path.clone()),
@@ -377,20 +382,20 @@ impl DiffViewer {
                                 .child(div().flex_none().when(viewed, |d| d.text_color(p.fg_muted)).child(name)),
                         )
                         .when(show_prs, |d| d.child(div().flex().gap(u(2.)).children(f.prs.iter().map(|&pr| div().size(u(6.)).rounded_full().bg(p.pr(pr))))))
-                        .when(threads > 0, |d| {
-                            let tip = format!("{threads} open thread{}", if threads == 1 { "" } else { "s" });
-                            d.child(
-                                div()
-                                    .id(SharedString::from(format!("file-threads-{}", f.path)))
-                                    .flex()
-                                    .items_center()
-                                    .gap(u(2.))
-                                    .text_color(p.accent)
-                                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-                                    .child(comment_icon(false, p.accent, p.bg_sidebar))
-                                    .child(threads.to_string()),
-                            )
-                        })
+                        .children(comments.into_iter().filter(|(_, n, ..)| *n > 0).map(|(key, n, what, icon)| {
+                            let tip = format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+                            div()
+                                .id(SharedString::from(format!("file-{key}-{}", f.path)))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(u(2.))
+                                .text_color(p.accent)
+                                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                                .child(icon)
+                                .child(n.to_string())
+                                .test_support()
+                        }))
                         .child(
                             div()
                                 .flex()
