@@ -53,6 +53,8 @@ pub fn mythos(models: &[AssistantModel]) -> Option<&AssistantModel> {
 struct ClaudeModel {
     value: String,
     display_name: String,
+    /// The exact model `value` stands for (older CLIs don't say).
+    resolved_model: Option<String>,
     #[serde(default)]
     supported_effort_levels: Vec<String>,
 }
@@ -79,10 +81,15 @@ fn discover_claude(mut command: std::process::Command, timeout: Duration) -> Res
     }
     let models: Vec<ClaudeModel> = serde_json::from_value(response["response"]["models"].clone())
         .map_err(|e| Error::Assistant(format!("Could not read Claude Code models: {e}")))?;
+    // "Default (recommended)" doesn't name its model; the entry for the same model does.
+    let default = models.iter().find(|m| m.value == "default").and_then(|m| m.resolved_model.as_ref());
+    let default_name = default
+        .and_then(|resolved| models.iter().find(|m| m.value != "default" && m.resolved_model.as_ref() == Some(resolved)))
+        .map(|m| format!("Default ({})", m.display_name));
     Ok(models.into_iter().map(|m| AssistantModel {
         is_default: m.value == "default",
+        display_name: default_name.clone().filter(|_| m.value == "default").unwrap_or(m.display_name),
         model: m.value,
-        display_name: m.display_name,
         hidden: false,
         supported_reasoning_efforts: m.supported_effort_levels.into_iter().map(|reasoning_effort| ReasoningEffort { reasoning_effort }).collect(),
     }).collect())
@@ -259,12 +266,17 @@ mod tests {
     fn finds_claude_mythos_only_when_the_account_lists_it() {
         let models = discover_claude(fake_claude("ok"), Duration::from_secs(3)).unwrap();
         assert!(models[0].is_default && !models[1].is_default);
+        assert_eq!((models[0].display_name.as_str(), models[1].display_name.as_str()), ("Default (Opus 5.5)", "Opus 5.5"));
         assert_eq!(models[1].supported_reasoning_efforts[3].reasoning_effort, "xhigh");
         let newest = mythos(&models).unwrap();
         assert_eq!((newest.model.as_str(), newest.display_name.as_str()), ("claude-mythos-5-2", "Mythos 5.2"));
 
         let models = discover_claude(fake_claude("no-mythos"), Duration::from_secs(3)).unwrap();
         assert!(!models.is_empty() && mythos(&models).is_none());
+
+        // A CLI that doesn't say what its aliases stand for.
+        let models = discover_claude(fake_claude("unresolved"), Duration::from_secs(3)).unwrap();
+        assert_eq!(models[0].display_name, "Default (recommended)");
     }
 
     #[test]

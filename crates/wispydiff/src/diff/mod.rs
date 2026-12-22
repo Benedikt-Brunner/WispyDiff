@@ -298,6 +298,24 @@ pub struct HiddenThread {
     pub settled: bool,
 }
 
+/// The reviewer's own comments on a line, not on GitHub yet: what its gutter icon says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PendingMark {
+    /// Only suggestions the reviewer hasn't accepted.
+    Suggested,
+    /// At least one draft.
+    Draft,
+}
+
+/// Where the comments go: the cards, the gutter icons and each file's counts.
+#[derive(Default)]
+struct Placement {
+    placed: Vec<Placed>,
+    marks: HashMap<(u32, bool), CommentMark>,
+    pending: HashMap<(u32, bool), PendingMark>,
+    tallies: HashMap<usize, HashMap<String, usize>>,
+}
+
 /// What a placed comment item shows.
 #[derive(Clone)]
 pub enum CommentKind {
@@ -313,8 +331,9 @@ pub struct CommentItem {
     pub anchor: Option<Anchor>,
     pub path: String,
     pub hidden: Option<HiddenThread>,
-    /// What a collapsed file counts this as ("open", a settled reason, "suggested", "draft"); None: always shown.
-    pub tally: Option<String>,
+    /// What the file's header and the file list count here ("open", a settled reason, "suggested",
+    /// "draft"; a thread also counts its queued replies as drafts). Empty: always shown.
+    pub tally: Vec<String>,
     pub kind: CommentKind,
 }
 
@@ -391,6 +410,8 @@ pub struct DiffViewer {
     pub built: Built,
     pub items_by_key: HashMap<String, CommentItem>,
     pub marks: HashMap<(u32, bool), CommentMark>,
+    /// Lines with drafts or suggestions, keyed like `marks`.
+    pub pending_marks: HashMap<(u32, bool), PendingMark>,
     pub tallies: HashMap<usize, HashMap<String, usize>>,
     pub list: ListState,
     anchor: Option<Place>,
@@ -512,6 +533,7 @@ impl DiffViewer {
             built: Built::default(),
             items_by_key: HashMap::new(),
             marks: HashMap::new(),
+            pending_marks: HashMap::new(),
             tallies: HashMap::new(),
             list: ListState::new(0, ListAlignment::Top, px(1200.)),
             anchor: None,
@@ -777,11 +799,12 @@ impl DiffViewer {
         for id in queued.difference(&self.agent_resolves) { self.revealed.remove(id); }
         self.agent_resolves = queued;
         let items = self.comment_items(cx);
-        let (placed, marks, tallies) = self.place_items(&built, &items, cx);
+        let Placement { placed, marks, pending, tallies } = self.place_items(&built, &items);
         built.place(placed);
         self.built = built;
         self.items_by_key = items.into_iter().map(|i| (i.key.clone(), i)).collect();
         self.marks = marks;
+        self.pending_marks = pending;
         self.tallies = tallies;
         self.list.reset_with_uniform_height(self.built.items.len(), u_px(20., cx));
         self.signature = self.layout_signature(cx);
@@ -1158,12 +1181,14 @@ impl DiffViewer {
                     preview: if queued { format!("Resolves on submit · {}", thread_preview(thread)) } else { thread_preview(thread) },
                     settled: queued || settled_reason(thread).is_some(),
                 });
+                let state = if queued { "Resolves on submit" } else { settled_reason(thread).unwrap_or("open") };
+                let replies = s.drafts.iter().filter(|d| d.draft.kind == wispy_core::drafts::DraftKind::Reply && d.draft.thread_id.as_ref() == Some(&thread.id)).count();
                 items.push(CommentItem {
                     key: format!("thread:{}", thread.id),
                     anchor,
                     path: thread.path.clone(),
                     hidden,
-                    tally: Some(if queued { "Resolves on submit" } else { settled_reason(thread).unwrap_or("open") }.into()),
+                    tally: std::iter::once(state).chain(std::iter::repeat_n("draft", replies)).map(String::from).collect(),
                     kind: CommentKind::Thread { pr_index: pr_threads.pr_index, thread: thread.clone() },
                 });
             }
@@ -1184,7 +1209,7 @@ impl DiffViewer {
                 anchor,
                 path,
                 hidden: None,
-                tally: Some(if draft.status == wispy_core::drafts::DraftStatus::Suggested { "suggested" } else { "draft" }.into()),
+                tally: vec![if draft.status == wispy_core::drafts::DraftStatus::Suggested { "suggested" } else { "draft" }.into()],
                 kind: CommentKind::Draft(shown.clone()),
             });
         }
@@ -1193,7 +1218,7 @@ impl DiffViewer {
                 (false, Some(line), Some(side)) => Some(Anchor { pr: target.pr_index as u8, path: target.path.clone(), side, line }),
                 _ => None,
             };
-            items.push(CommentItem { key: target.key.clone(), anchor, path: target.path.clone(), hidden: None, tally: None, kind: CommentKind::Composer });
+            items.push(CommentItem { key: target.key.clone(), anchor, path: target.path.clone(), hidden: None, tally: Vec::new(), kind: CommentKind::Composer });
         }
         items
     }
@@ -1208,13 +1233,7 @@ impl DiffViewer {
         map.from_new_line(head)
     }
 
-    #[allow(clippy::type_complexity)]
-    fn place_items(
-        &self,
-        built: &Built,
-        items: &[CommentItem],
-        _: &App,
-    ) -> (Vec<Placed>, HashMap<(u32, bool), CommentMark>, HashMap<usize, HashMap<String, usize>>) {
+    fn place_items(&self, built: &Built, items: &[CommentItem]) -> Placement {
         let anchors: Vec<Anchor> = {
             let mut unique: HashMap<String, Anchor> = HashMap::new();
             for item in items {
@@ -1228,9 +1247,7 @@ impl DiffViewer {
             Ok(found) => anchors.iter().map(anchor_key).zip(found).collect(),
             Err(_) => HashMap::new(),
         };
-        let mut placed = Vec::new();
-        let mut marks: HashMap<(u32, bool), CommentMark> = HashMap::new();
-        let mut tallies: HashMap<usize, HashMap<String, usize>> = HashMap::new();
+        let Placement { mut placed, mut marks, mut pending, mut tallies } = Placement::default();
         for item in items {
             let (file, offset) = match &item.anchor {
                 Some(anchor) => {
@@ -1255,14 +1272,19 @@ impl DiffViewer {
                 continue;
             }
             let after = segment.start + offset.unwrap_or(0);
-            if let Some(tally) = &item.tally {
+            for tally in &item.tally {
                 *tallies.entry(file).or_default().entry(tally.clone()).or_default() += 1;
-                if segment.mode == Mode::Collapsed {
-                    continue;
-                }
+            }
+            if !item.tally.is_empty() && segment.mode == Mode::Collapsed {
+                continue;
+            }
+            let right = segment.mode == Mode::Split && item.anchor.as_ref().is_some_and(|a| a.side == Side::Right);
+            if let (CommentKind::Draft(shown), Some(_)) = (&item.kind, offset) {
+                let kind = if shown.draft.status == wispy_core::drafts::DraftStatus::Suggested { PendingMark::Suggested } else { PendingMark::Draft };
+                let mark = pending.entry((after, right)).or_insert(kind);
+                *mark = (*mark).max(kind);
             }
             if let Some(hidden) = &item.hidden {
-                let right = segment.mode == Mode::Split && item.anchor.as_ref().is_some_and(|a| a.side == Side::Right);
                 let mark = marks.entry((after, right)).or_insert_with(|| CommentMark { header: after == segment.start, right, settled: true, threads: Vec::new() });
                 mark.threads.push(hidden.clone());
                 mark.settled &= hidden.settled;
@@ -1270,7 +1292,7 @@ impl DiffViewer {
             }
             placed.push(Placed { key: item.key.clone(), after });
         }
-        (placed, marks, tallies)
+        Placement { placed, marks, pending, tallies }
     }
 
     pub fn hide_thread(&mut self, id: &str, cx: &mut Context<Self>) {

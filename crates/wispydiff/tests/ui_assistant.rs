@@ -6,6 +6,7 @@ use ui_c_support::*;
 use wispy_core::assistant::{CommentAction, Thread};
 use wispy_core::drafts::DraftStatus;
 use wispydiff::diff::assistant::{self, AssistantPanel};
+use wispydiff::diff::PendingMark;
 
 fn panel(ui: &Ui, cx: &impl AppContext) -> Entity<AssistantPanel> {
     ui.diff(cx)
@@ -104,7 +105,7 @@ async fn codex_picker_discovers_models_and_retunes_conversation(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
-async fn claude_picker_offers_mythos_the_account_has(cx: &mut TestAppContext) {
+async fn claude_picker_names_versions_and_offers_mythos_the_account_has(cx: &mut TestAppContext) {
     let f = Fixture::new();
     let ui = Ui::mount(cx, &f);
     ui.open(cx, 2).await;
@@ -120,6 +121,8 @@ async fn claude_picker_offers_mythos_the_account_has(cx: &mut TestAppContext) {
     assert!(f.log().iter().any(|l| l["discovery"] == true), "asked the CLI which models the account has");
     let shown = ui.snapshots(cx);
     assert!(!shown.iter().any(|s| s.path().last() == Some(&gpui_kit::ElementId::Name("model-claude-mythos-5-1".into()))), "only the newest Mythos");
+    let labels = panel(&ui, cx).read_with(cx, |p, _| ["", "opus", "haiku"].map(|m| p.testing_claude_label(m)));
+    assert_eq!(labels, ["Default (Opus 5.5)", "Opus 5.5", "Haiku"], "the CLI didn't list Haiku");
     click_element(&ui, cx, "model-claude-mythos-5-2");
     click_element(&ui, cx, "assistant-agent");
     let thread = ask(&ui, cx, "Explain the change").await;
@@ -498,11 +501,18 @@ async fn suggested_comment_opens_its_diff_card_and_only_acceptance_creates_a_dra
     click_element(&ui, cx, &format!("comment-ref-{}-1-0", thread.id));
     ui.frame(cx);
     assert_eq!(hidden_count(cx), hidden - 1);
+    let marks = |cx: &TestAppContext| ui.diff(cx).read_with(cx, |d, _| d.pending_marks.values().copied().collect::<Vec<_>>());
+    assert_eq!(marks(cx), [PendingMark::Suggested]);
+    assert!(ui.shown(cx, "file-suggested-src/Module0/Service0.php").is_some());
     click_element(&ui, cx, &format!("accept-{id}"));
     ui.wait(cx, "accepted once", |cx| {
         let drafts = &ui.session.read(cx).drafts;
         drafts.len() == 1 && drafts[0].draft.id == *id && drafts[0].draft.is_pending()
     }).await;
+    ui.frame(cx);
+    assert_eq!(marks(cx), [PendingMark::Draft]);
+    assert!(ui.shown(cx, "file-drafts-src/Module0/Service0.php").is_some());
+    assert!(ui.shown(cx, "file-suggested-src/Module0/Service0.php").is_none());
     let assistant = panel(&ui, cx);
     cx.update_window(ui.window, |_, window, cx| assistant.update(cx, |p, cx| p.focus_question(window, cx))).unwrap();
     let proposal = ask(&ui, cx, r#"tools:[["list_drafts",{}],["propose_draft_change",{"ref":"d1","action":"edit","reason":"Clarify the edge case","body":"Check zero capacity."}]]"#).await;
