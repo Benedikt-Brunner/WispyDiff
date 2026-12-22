@@ -5,7 +5,7 @@ A distraction-free, keyboard-first desktop app (macOS, Linux) for reviewing **st
 ## Platform & architecture
 - **Native, all Rust.** The core (git, GitHub sync, SQLite, tree-sitter, assistant CLIs) and a GPUI UI (gpui-kit components) in one process; no webview.
 - **Custom title bar**: the window's bar holds the app's header (logo → inbox, the range header, Submit review, "load latest"), so it takes no extra space; window controls are drawn on Linux, the traffic lights stay on macOS.
-- Personal, macOS and Linux, unsigned, no telemetry. Nothing hard-coded: assistant CLIs via the interactive login shell’s `PATH` (so a desktop launcher’s system copy cannot shadow the terminal’s installation), other CLIs via `PATH`, token via `gh auth token`, data in `~/Library/Application Support/WispyDiff` (Linux: `~/.local/share/WispyDiff`).
+- Personal, macOS and Linux, unsigned, no telemetry. Nothing hard-coded: assistant CLIs via the interactive login shell’s `PATH` (so a desktop launcher’s system copy cannot shadow the terminal’s installation; without a `claude` there, the newest copy the Claude desktop app keeps for itself), other CLIs via `PATH`, token via `gh auth token`, data in `~/Library/Application Support/WispyDiff` (Linux: `~/.local/share/WispyDiff`).
 - Preferences from the earlier Tauri build (its WebKit localStorage) are carried over once, on the first launch without a `prefs.json`.
 - Text boxes (composer, review summary, merge message, assistant question) grow with their content up to a limit, then scroll; there is no drag-to-resize handle.
 - Shortcuts are written with `⌘`; on Linux it is `Ctrl` (Super belongs to the desktop), and the UI labels say so.
