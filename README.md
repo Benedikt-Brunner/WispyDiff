@@ -30,7 +30,8 @@ performance budgets in detail. Shortcuts are written with ⌘; on Linux use Ctrl
   [git-core PPA](https://launchpad.net/~git-core/+archive/ubuntu/ppa).
 - The [GitHub CLI](https://cli.github.com), signed in (`gh auth login`); WispyDiff reads its
   token via `gh auth token`
-- Optional: the `claude` or `codex` CLI on your `PATH` for the assistant panel
+- Optional, for the assistant panel: the `claude` or `codex` CLI on your `PATH`. Without `claude`, the
+  copy the Claude desktop app installs for its Code tab is used
 
 ## Getting started
 

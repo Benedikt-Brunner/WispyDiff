@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 
+mod claude_desktop;
 mod models;
 mod guidance;
 pub(crate) use guidance::review_guidance;
@@ -23,11 +24,19 @@ pub enum Provider {
 
 impl Provider {
     /// Resolve assistant CLIs as the user's terminal does, even if the desktop PATH
-    /// already contains an older system installation. Explicit test overrides win.
+    /// already contains an older system installation. Explicit test overrides win. Without a
+    /// `claude` there, the Claude desktop app's own copy runs.
     fn command(self) -> Command {
         let binary = self.binary();
         let path = if Path::new(&binary).is_absolute() { None } else { crate::shell_env::interactive_shell_path() };
-        let mut cmd = Command::new(&binary);
+        let desktop = || {
+            let path = path.map(Into::into).or_else(|| std::env::var_os("PATH")).unwrap_or_default();
+            if claude_desktop::on_path(&binary, &path) { None } else { claude_desktop::cli() }
+        };
+        let bundled = if self == Provider::Claude && binary == "claude" { desktop() } else { None };
+        let mut cmd = Command::new(bundled.as_deref().unwrap_or(Path::new(&binary)));
+        // The app updates its copy itself. Left to it, the CLI would install a second one in `~/.local`.
+        if bundled.is_some() { cmd.env("DISABLE_AUTOUPDATER", "1"); }
         if let Some(path) = path { cmd.env("PATH", path); }
         cmd
     }
@@ -166,6 +175,48 @@ mod cli_resolution_tests {
             .output().unwrap();
         assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     }
+
+    #[test]
+    fn claude_desktop_copy_runs_without_a_claude_in_the_shell() {
+        if let Ok(expected) = std::env::var("WISPY_RESOLUTION_CHILD") {
+            let ask = Ask { provider: Provider::Claude, model: None, effort: None,
+                prompt: String::new(), resume: None, tools: None, add_dirs: Vec::new() };
+            for mut cmd in [command(&ask, &std::env::temp_dir()), sign_in_command(Provider::Claude)] {
+                let output = cmd.output().unwrap();
+                assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = |path: PathBuf, text: String| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("#!/bin/sh\nprintf \"{text}\"\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let path = dir.path().join("terminal");
+        let shell = dir.path().join("shell");
+        script(shell.clone(), format!("__WISPY_PATH__{}__WISPY_PATH__", path.display()));
+        let run = |expected: &str| {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "assistant::cli_resolution_tests::claude_desktop_copy_runs_without_a_claude_in_the_shell", "--nocapture"])
+                .env("WISPY_RESOLUTION_CHILD", expected)
+                .env_remove("WISPY_CLAUDE_BIN").env_remove("XDG_CONFIG_HOME").env_remove("DISABLE_AUTOUPDATER")
+                .env("HOME", dir.path()).env("SHELL", &shell).env("PATH", &path)
+                .output().unwrap();
+            assert!(output.status.success(), "{expected}: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        };
+        let desktop = claude_desktop::folder(dir.path(), None);
+        // Versions compare as numbers, and one still being downloaded has nothing to run yet.
+        script(desktop.join("2.1.99/claude"), "old".into());
+        script(desktop.join("2.1.354/0c55b4b2/claude"), "newest, updates off: $DISABLE_AUTOUPDATER".into());
+        std::fs::create_dir_all(desktop.join("2.1.355/77aa")).unwrap();
+        std::fs::create_dir_all(desktop.join(".not-empty")).unwrap();
+        run("newest, updates off: 1");
+        script(desktop.join("2.1.356/claude.app/Contents/MacOS/claude"), "bundle, updates off: $DISABLE_AUTOUPDATER".into());
+        run("bundle, updates off: 1");
+        script(path.join("claude"), "terminal, updates off: $DISABLE_AUTOUPDATER".into());
+        run("terminal, updates off:");
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -252,7 +303,8 @@ pub fn run(ask: &Ask, cwd: &Path, mut on_event: impl FnMut(&AssistantEvent)) -> 
     use std::io::Write;
     let mut child = command(ask, cwd).spawn().map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => {
-            crate::Error::Assistant(format!("`{}` not found — is it installed and on your shell's PATH?", ask.provider.binary()))
+            let or = if ask.provider == Provider::Claude { ", or is the Claude desktop app set up for Claude Code" } else { "" };
+            crate::Error::Assistant(format!("`{}` not found — is it installed and on your shell's PATH{or}?", ask.provider.binary()))
         }
         _ => e.into(),
     })?;
