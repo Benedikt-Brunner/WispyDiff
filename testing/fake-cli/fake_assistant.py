@@ -272,7 +272,8 @@ def model_server():
 
 def claude_models(args):
     """Claude Code's `initialize` handshake (model discovery only, hooks off). WISPY_FAKE_MODELS:
-    `no-mythos` (an account without it), `error`, `timeout`."""
+    `no-mythos` (an account without it), `unresolved` (a CLI that doesn't say what its aliases stand
+    for), `error`, `timeout`."""
     write_log({"provider": "claude", "args": args, "discovery": True})
     assert json.loads(args[args.index("--settings") + 1]) == {"disableAllHooks": True}
     mode = os.environ.get("WISPY_FAKE_MODELS", "ok")
@@ -286,9 +287,13 @@ def claude_models(args):
     else:
         efforts = ["low", "medium", "high", "xhigh", "max"]
         models = [{"value": v, "displayName": n, "supportedEffortLevels": efforts} for v, n in
-            [("default", "Default (recommended)"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("claude-opus-4-8", "Opus 4.8")]]
+            [("default", "Default (recommended)"), ("opus", "Opus 5.5"), ("sonnet", "Sonnet 5.5"), ("claude-opus-4-8", "Opus 4.8")]]
         if mode != "no-mythos":
             models += [{"value": f"claude-mythos-5-{v}", "displayName": f"Mythos 5.{v}", "supportedEffortLevels": efforts} for v in (2, 1)]
+        if mode != "unresolved":
+            aliases = {"default": "claude-opus-5-5", "opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5"}
+            for model in models:
+                model["resolvedModel"] = aliases.get(model["value"], model["value"])
         response = {"subtype": "success", "request_id": message["request_id"], "response": {"commands": [], "models": models}}
     print(json.dumps({"type": "control_response", "response": response}), flush=True)
     sys.stdin.read()

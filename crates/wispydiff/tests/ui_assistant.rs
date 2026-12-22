@@ -105,7 +105,7 @@ async fn codex_picker_discovers_models_and_retunes_conversation(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
-async fn claude_picker_offers_mythos_the_account_has(cx: &mut TestAppContext) {
+async fn claude_picker_names_versions_and_offers_mythos_the_account_has(cx: &mut TestAppContext) {
     let f = Fixture::new();
     let ui = Ui::mount(cx, &f);
     ui.open(cx, 2).await;
@@ -121,6 +121,8 @@ async fn claude_picker_offers_mythos_the_account_has(cx: &mut TestAppContext) {
     assert!(f.log().iter().any(|l| l["discovery"] == true), "asked the CLI which models the account has");
     let shown = ui.snapshots(cx);
     assert!(!shown.iter().any(|s| s.path().last() == Some(&gpui_kit::ElementId::Name("model-claude-mythos-5-1".into()))), "only the newest Mythos");
+    let labels = panel(&ui, cx).read_with(cx, |p, _| ["", "opus", "haiku"].map(|m| p.testing_claude_label(m)));
+    assert_eq!(labels, ["Default (Opus 5.5)", "Opus 5.5", "Haiku"], "the CLI didn't list Haiku");
     click_element(&ui, cx, "model-claude-mythos-5-2");
     click_element(&ui, cx, "assistant-agent");
     let thread = ask(&ui, cx, "Explain the change").await;

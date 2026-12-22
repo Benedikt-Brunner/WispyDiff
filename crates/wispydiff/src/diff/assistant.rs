@@ -156,8 +156,8 @@ pub struct AssistantPanel {
     sign_in: Option<SignIn>,
     question: Entity<TextareaState>,
     codex_models: Vec<AssistantModel>,
-    /// What Claude Code offers this account (`None` until discovered); only Mythos is picked from
-    /// it, the aliases above are always there.
+    /// What Claude Code offers this account (`None` until discovered): the versions the aliases
+    /// above stand for, and Mythos. The aliases are always there.
     claude_models: Option<Vec<AssistantModel>>,
     claude_loading: bool,
     models_loading: bool,
@@ -787,20 +787,31 @@ impl AssistantPanel {
         }).detach();
     }
 
-    /// Asks Claude Code once which models the account has (a failure leaves only the aliases and
-    /// tries again next time the picker opens).
+    /// Asks Claude Code which models the account has, each time the picker opens: an updated CLI can
+    /// point its aliases at newer versions. What it said before stays meanwhile, or if it fails.
     fn load_claude_models(&mut self, cx: &mut Context<Self>) {
-        if self.claude_loading || self.claude_models.is_some() { return; }
+        if self.claude_loading { return; }
         self.claude_loading = true;
         let task = self.backend.claude_models();
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.claude_loading = false;
-                this.claude_models = result.ok();
+                if let Ok(models) = result { this.claude_models = Some(models); }
                 cx.notify();
             });
         }).detach();
+    }
+
+    /// A Claude model as the picker names it: with the version Claude Code says it runs, once known.
+    pub(super) fn claude_label(&self, model: &str) -> String {
+        let known = self.claude_models.iter().flatten().find(|m| if model.is_empty() { m.is_default } else { m.model == model });
+        match known {
+            Some(known) => known.display_name.clone(),
+            None if model.is_empty() => "Default".into(),
+            None if CLAUDE_MODELS.contains(&model) => capitalize(model),
+            None => model.into(),
+        }
     }
 
     fn codex_efforts(&self, model: &str) -> Vec<String> {
@@ -1675,7 +1686,7 @@ impl AssistantPanel {
             .child(div().size(u(7.)).rounded_full().bg(if provider == Provider::Claude { p.pr(1) } else { p.add_fg }))
             .child(div().text_color(p.fg).child(provider_name(provider)))
             .child(div().text_color(p.fg_muted).child("·"))
-            .child(part(if model.is_empty() { "default model".into() } else { model.clone() }, !model.is_empty()))
+            .child(part(if model.is_empty() { "default model".into() } else if provider == Provider::Claude { self.claude_label(&model) } else { model.clone() }, !model.is_empty()))
             .child(div().text_color(p.fg_muted).child("·"))
             .child(part(if effort.is_empty() { "default effort".into() } else { effort.clone() }, !effort.is_empty()))
             .child(div().text_color(p.fg_muted).child("▾"))
@@ -1750,7 +1761,7 @@ impl AssistantPanel {
         });
         let models: Vec<AnyElement> = if provider == Provider::Claude {
             let mut choices: Vec<(String, String)> = CLAUDE_MODELS.iter()
-                .map(|m| (m.to_string(), if m.is_empty() { "Default".to_string() } else { capitalize(m) }))
+                .map(|m| (m.to_string(), self.claude_label(m)))
                 .collect();
             // Mythos only for accounts Claude Code offers it to.
             let discovered = self.claude_models.as_deref();
@@ -1758,7 +1769,7 @@ impl AssistantPanel {
                 choices.push((mythos.model.clone(), mythos.display_name.clone()));
             }
             if !model.is_empty() && !choices.iter().any(|(value, _)| *value == model) {
-                let label = if discovered.is_some_and(|ms| !ms.iter().any(|m| m.model == model)) { format!("{model} (unavailable)") } else { model.clone() };
+                let label = if discovered.is_some_and(|ms| !ms.iter().any(|m| m.model == model)) { format!("{model} (unavailable)") } else { self.claude_label(&model) };
                 choices.push((model.clone(), label));
             }
             choices.into_iter().map(|(value, label)| {
