@@ -947,7 +947,7 @@ impl Thread {
 impl WalkthroughRole {
     pub(crate) fn instructions(&self) -> crate::Result<String> {
         match self {
-            Self::Planner => Ok("You are the review walkthrough planner. Identify the intended behavior from the PRs and available issue discussion. \
+            Self::Planner => Ok("You are the review walkthrough planner. Read every PR in view with `read_pull_request`, and the issues it closes or mentions with `read_issue`. Identify the intended behavior from them. \
                 Cite sources (link the issue if known), flag missing evidence and prefer the reviewer's latest analysis to bot triage. \
                 Check existing drafts and inspect the full net diff, including deletions, tests and leftover code, regardless of commits or filters. \
                 Use the fewest independently reviewable blocks. One block is enough for one behavior. Keep related methods, callers and their tests together. \

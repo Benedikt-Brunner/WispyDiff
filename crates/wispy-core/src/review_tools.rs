@@ -922,7 +922,7 @@ impl crate::mcp::Tools for ReviewTools<'_> {
 
     fn call(&self, name: &str, args: &Value) -> Result<String, String> {
         let _version = match name {
-            "wait_for_context" | "request_repository" => None,
+            "wait_for_context" | "request_repository" | "read_pull_request" | "read_issue" => None,
             _ => self.service.current_walkthrough(self.caller).map_err(|e| e.to_string())?,
         };
         match name {
