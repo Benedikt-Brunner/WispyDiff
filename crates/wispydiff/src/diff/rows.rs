@@ -4,6 +4,7 @@
 use std::rc::Rc;
 
 use gpui_kit::prelude::*;
+use gpui_kit::TestSupportExt;
 use gpui_kit::{
     div, font, pattern_slash, px, AnyElement, App, ClickEvent, Context, FontWeight, Hsla, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, SharedString, StyledText, TextLayout, WeakEntity, Window,
@@ -387,8 +388,11 @@ impl DiffViewer {
             .child(number(row.o))
             .child(number(row.n))
             // Hovering the row shows "+" (comment here) in place of the sign, or of the icon that
-            // takes the sign's place on a line with drafts or suggestions.
-            .child(if self.row_referenced(file, Mode::Unified, offset, None) {
+            // takes the sign's place on a line with drafts or suggestions. A hidden thread's icon
+            // stays while hovered: clicking it is how the thread comes back.
+            .child(if let Some(mark) = &mark {
+                div().w(u(13.)).h(u(ROW)).flex_none().flex().items_center().child(self.mark_button(("mark", row_index as usize), mark, cx).test_support())
+            } else if self.row_referenced(file, Mode::Unified, offset, None) {
                 div().w(u(13.)).h(u(ROW)).flex_none().child(add_sign_shown(p))
             } else {
                 div()
@@ -403,7 +407,6 @@ impl DiffViewer {
                     .child(add_sign_in(p, "diff-row").absolute().top_0().left_0().size_full())
             })
             .children(marker.map(|id| self.assistant_mark(id, cx)))
-            .children(mark.map(|m| self.mark_button(("mark", row_index as usize), &m, cx)))
             .on_mouse_down(MouseButton::Left, gutter_handler(weak.clone(), GutterEvent::Down, file, Mode::Unified, offset, true))
             .on_mouse_up(MouseButton::Left, gutter_up(weak.clone(), file, Mode::Unified, offset, true))
             .on_mouse_move(gutter_move(weak.clone(), file, Mode::Unified, offset, true));
@@ -539,15 +542,24 @@ impl DiffViewer {
                     .justify_end()
                     .children(number.map(|n| n.to_string()))
                     // Hovering the half shows "+" (comment here) after the number, where a line with
-                    // drafts or suggestions has their icon.
+                    // drafts or suggestions has their icon. A hidden thread's icon stays there.
+                    .when_some(mark.as_ref(), |d, m| {
+                        let id = ("half-mark", row_index as usize * 2 + new_side as usize);
+                        d.child(div().absolute().top_0().right(u(2.)).h(u(ROW)).flex().items_center().child(self.mark_button(id, m, cx).test_support()))
+                    })
+                    // The "+" keeps its room under the icon, so the number stays put.
                     .when(!filler, |d| {
                         let shown = self.row_referenced(file, Mode::Split, offset, Some(new_side));
-                        d.child(if shown { add_sign_shown(p) } else { add_sign_in(p, "diff-half") }.pl(u(2.)))
-                            .when_some(pending.filter(|_| !shown), |d, mark| d.child(pending_sign(mark, p, "diff-half").absolute().top_0().right(u(2.))))
+                        let sign = match (&mark, shown) {
+                            (Some(_), _) => add_sign_shown(p).invisible(),
+                            (None, true) => add_sign_shown(p),
+                            (None, false) => add_sign_in(p, "diff-half"),
+                        };
+                        d.child(sign.pl(u(2.)))
+                            .when_some(pending.filter(|_| !shown && mark.is_none()), |d, mark| d.child(pending_sign(mark, p, "diff-half").absolute().top_0().right(u(2.))))
                     }),
             )
-            .children(marker.map(|id| self.assistant_mark(id, cx)))
-            .children(mark.map(|m| self.mark_button(("half-mark", row_index as usize * 2 + new_side as usize), &m, cx)));
+            .children(marker.map(|id| self.assistant_mark(id, cx)));
         if !filler {
             gutter_el = gutter_el
                 .cursor_pointer()
