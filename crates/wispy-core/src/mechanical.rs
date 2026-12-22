@@ -23,6 +23,7 @@ use tree_sitter::{Node, Parser, Tree};
 
 use crate::highlight::Language;
 use crate::model::{row_kind, Row};
+use crate::symbols::FUNCTIONS;
 
 /// A run of a file's unified rows (header = offset 0) that only changes code mechanically.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,20 +252,6 @@ fn grammar(language: Language) -> Option<tree_sitter::Language> {
         Language::Yaml | Language::Html | Language::Vue | Language::Twig | Language::Sql => return None,
     })
 }
-
-const FUNCTIONS: &[&str] = &[
-    "function_declaration",
-    "function_expression",
-    "function",
-    "generator_function_declaration",
-    "generator_function",
-    "arrow_function",
-    "method_definition",
-    "function_definition",
-    "method_declaration",
-    "anonymous_function",
-    "anonymous_function_creation_expression",
-];
 
 const STRINGS: &[&str] = &["string", "template_string", "encapsed_string", "heredoc", "nowdoc", "regex", "string_value", "shell_command_expression"];
 

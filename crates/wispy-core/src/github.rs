@@ -184,6 +184,13 @@ impl GitHubClient {
         Ok(GitHubClient { api_base, uploads_base, token: token.into(), http })
     }
 
+    /// Runs `call` on a thread outside the async runtime. It gets a client of its own: connections
+    /// end with the runtime that opened them, and the shared client would keep offering them.
+    pub(crate) fn blocking<T>(&self, call: impl AsyncFnOnce(&GitHubClient) -> Result<T>) -> Result<T> {
+        let client = GitHubClient::new(self.api_base.clone(), self.token.clone())?;
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(call(&client))
+    }
+
     pub fn token(&self) -> &str {
         &self.token
     }

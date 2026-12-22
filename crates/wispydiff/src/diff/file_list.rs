@@ -5,8 +5,8 @@
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt;
 use gpui_kit::{
-    div, px, AnyElement, App, Context, DragMoveEvent, FontWeight, KeyBinding, Render, SharedString,
-    Window,
+    anchored, deferred, div, px, AnyElement, App, Context, DragMoveEvent, Entity, FontWeight,
+    KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString, Window,
 };
 
 use super::layout::Mode;
@@ -32,6 +32,12 @@ pub fn bind_keys(cx: &mut App) {
 const MIN_WIDTH: f32 = 180.;
 /// A sidebar never takes more than this share of the window.
 const MAX_SHARE: f32 = 0.6;
+
+#[derive(Default)]
+struct FileMenu {
+    slot: crate::menu::MenuSlot,
+    position: Point<Pixels>,
+}
 
 /// A line of the file list.
 pub enum FileRow {
@@ -112,11 +118,11 @@ impl DiffViewer {
         self.set_sidebar_width(key, Some(width), cx);
     }
 
-    pub fn render_file_list(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_file_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx).clone();
         let files = self.view.summary.files.clone();
         let filtered = self.filtered();
-        let filtered_count = filtered.iter().filter(|f| **f).count();
+        let filtered_count = files.iter().enumerate().filter(|(i, f)| filtered[*i] && self.in_block(&f.path)).count();
         let current = self.current();
         // The current file's directories open when it is reached (not again while it stays current,
         // so they can be folded by hand).
@@ -150,7 +156,12 @@ impl DiffViewer {
         }
         let count = rows.len();
         self.file_rows = std::rc::Rc::new(rows);
-        let list = gpui_kit::uniform_list("file-list", count, cx.processor(|this, range: std::ops::Range<usize>, _, cx| this.render_file_rows(range, cx)))
+        let menu = window.use_keyed_state(("file-menu", cx.entity_id()), cx, |_, _| FileMenu::default());
+        let popup = menu.read(cx).slot.get("blocks").map(|items| {
+            deferred(anchored().position(menu.read(cx).position).snap_to_window_with_margin(px(8.))
+                .child(div().id("file-blocks").test_support().child(items)))
+        });
+        let list = gpui_kit::uniform_list("file-list", count, cx.processor(move |this, range: std::ops::Range<usize>, _, cx| this.render_file_rows(range, &menu, cx)))
             .track_scroll(&self.file_scroll)
             .flex_1()
             .min_h(px(0.))
@@ -191,7 +202,28 @@ impl DiffViewer {
             .border_r_1()
             .border_color(p.border)
             .font_family(crate::ui::sans_family(cx))
+            .children(popup)
             .child(resize_handle("files", false, cx))
+            .children(self.block_scope.as_ref().map(|scope| {
+                div()
+                    .id("walkthrough-clear-scope")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(u(6.))
+                    .m(u(6.))
+                    .px(u(8.))
+                    .py(u(4.))
+                    .rounded(u(6.))
+                    .bg(p.selection)
+                    .text_size(u(12.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(p.accent.opacity(0.2)))
+                    .on_click(cx.listener(|this, _, _, cx| this.scope_block(None, cx)))
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(format!("Block · {}", scope.title)))
+                    .child("×")
+                    .test_support()
+            }))
             .when(files.is_empty(), |d| d.child(div().p(u(12.)).text_size(u(12.)).text_color(p.fg_muted).child("No changed files")))
             .child(div().relative().flex_1().min_h(px(0.)).flex().flex_col().child(list).child(gpui_kit::base::Scrollbar::vertical(&self.file_scroll)))
             .child(
@@ -252,7 +284,46 @@ impl DiffViewer {
             .into_any_element()
     }
 
-    fn render_file_rows(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    // A closed panel can still be current after switching ranges. Never call
+    // open_walkthrough (which can start planning) for a different view.
+    fn file_walkthrough(&self, cx: &App) -> Option<Entity<super::assistant::AssistantPanel>> {
+        self.walkthrough_subscription.as_ref()?;
+        let panel = self.s(cx).walkthrough.current()?;
+        let planner = panel.read(cx).planner()?;
+        planner.prs.iter().copied().eq(self.prs[self.lo..=self.hi].iter().map(|pr| pr.number)).then_some(panel)
+    }
+
+    fn file_menu(&self, file: usize, menu: &Entity<FileMenu>, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.file_walkthrough(cx) else { return };
+        let Some(planner) = panel.read(cx).planner() else { return };
+        let Some(plan) = &planner.plan else { return };
+        let path = &self.view.summary.files[file].path;
+        let mut labels = Vec::new();
+        let mut blocks = Vec::new();
+        for (index, block) in plan.blocks.iter().enumerate() {
+            if block.files.iter().any(|location| location.path() == path) {
+                labels.push(format!("Walkthrough · {}. {}", index + 1, block.title).into());
+                blocks.push(planner.block_ids[index].clone());
+            }
+        }
+        if blocks.is_empty() { return; }
+        let viewer = cx.weak_entity();
+        menu.update(cx, |menu, cx| {
+            menu.position = position;
+            menu.slot.toggle("blocks", labels, None, |menu| &mut menu.slot, move |_, picked, window, cx| {
+                let _ = viewer.update(cx, |this, cx| {
+                    let Some(panel) = this.file_walkthrough(cx) else { return };
+                    let Some(planner) = panel.read(cx).planner() else { return };
+                    let Some(index) = planner.block_ids.iter().position(|id| id == &blocks[picked]) else { return };
+                    this.open_walkthrough(window, cx);
+                    panel.update(cx, |p, cx| p.walk_block(index, true, cx));
+                });
+            }, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn render_file_rows(&mut self, range: std::ops::Range<usize>, menu: &Entity<FileMenu>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = palette(cx).clone();
         let rows = self.file_rows.clone();
         let current = self.file_list_current;
@@ -276,6 +347,7 @@ impl DiffViewer {
                         None => (String::new(), f.path.clone()),
                     };
                     let path = f.path.clone();
+                    let menu = menu.clone();
                     div()
                         .id(("file", i))
                         .w_full()
@@ -333,6 +405,10 @@ impl DiffViewer {
                                 .when(f.additions > 0, |d| d.child(div().text_color(p.add_fg).child(format!("+{}", f.additions))))
                                 .when(f.deletions > 0, |d| d.child(div().text_color(p.del_fg).child(format!("−{}", f.deletions)))),
                         )
+                        .test_support()
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.file_menu(i, &menu, event.position, window, cx);
+                        }))
                         .into_any_element()
                 }
                 FileRow::Dir { path, name, depth, files } => {
@@ -370,7 +446,7 @@ impl DiffViewer {
 
     /// The menu's extensions for the files in view (see [`menu_extensions`]).
     pub(crate) fn extensions(&self) -> Vec<(String, usize, usize)> {
-        menu_extensions(self.view.summary.files.iter().map(|f| f.path.as_str()))
+        menu_extensions(self.view.summary.files.iter().filter(|f| self.in_block(&f.path)).map(|f| f.path.as_str()))
     }
 
     /// Ticking an extension (or "Show all") switches a filter that was off back on.

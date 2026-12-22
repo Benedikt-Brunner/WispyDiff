@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use support::{pull_request, OriginRepo};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-use wispy_core::assistant::{AssistantEvent, CommentAction, Provider};
+use wispy_core::assistant::{AssistantEvent, CommentAction, Provider, WalkthroughRole};
 use wispy_core::cache::Cache;
 use wispy_core::drafts::{DraftKind, DraftStatus};
 use wispy_core::github::{GitHubClient, ReviewThread, Side, ThreadComment, Verdict};
@@ -100,9 +100,10 @@ async fn only_current_in_range_threads_can_be_queued_and_only_submit_resolves_th
         ["resolve_thread", {"thread_id":"uncertain"}],
         ["resolve_thread", {"thread_id":"fixed"}],
         ["suggest_resolution", {"thread_id":"dismiss", "reason":reason}],
+        ["set_plan", {"goal":"Check the guard", "blocks":[{"title":"Guard", "description":"Check inputs", "files":["a.txt"]}], "excluded":[]}],
     ]);
-    let peer = service.ask(&snapshot, (0, 0), None, new(Provider::Codex), &[], &format!("tools:{steps}"), |_| {}).unwrap();
-    let answer = &peer.messages[1];
+    let planner = service.ask_walkthrough(&snapshot, (0, 0), None, new(Provider::Codex), &[], &format!("tools:{steps}"), WalkthroughRole::Planner, |_| {}).unwrap();
+    let answer = &planner.messages[1];
     assert!(answer.text.contains("\"local_resolution\":\"suggested\""));
     assert_eq!(answer.comments[0].action, CommentAction::SuggestResolve);
     assert_eq!(answer.comments[0].draft, actions[6].draft);

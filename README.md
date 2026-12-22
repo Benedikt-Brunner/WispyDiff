@@ -30,7 +30,8 @@ performance budgets in detail. Shortcuts are written with ⌘; on Linux use Ctrl
   [git-core PPA](https://launchpad.net/~git-core/+archive/ubuntu/ppa).
 - The [GitHub CLI](https://cli.github.com), signed in (`gh auth login`); WispyDiff reads its
   token via `gh auth token`
-- Optional: the `claude` or `codex` CLI on your `PATH` for the assistant panel
+- Optional, for the assistant panel: the `claude` or `codex` CLI on your `PATH`. Without `claude`, the
+  copy the Claude desktop app installs for its Code tab is used
 
 ## Getting started
 
@@ -61,11 +62,39 @@ comments. Click a chat action to see the full comment and the lines it refers to
 edit the suggestion, or dismiss it. Only accepted suggestions become drafts. The assistant can
 revise its own untouched drafts. Changes to your drafts need your approval.
 
+The assistant can read the descriptions and comments of PRs and issues on GitHub to learn what a change
+is meant to do.
+
 The assistant can queue a GitHub conversation for resolution when the code fully addresses it.
 If a fix looks likely but needs confirmation, the assistant suggests resolving it and explains why.
-Nothing reaches GitHub until you submit. Other assistant conversations in the stack can exchange
-notes. A note waits for the next question and never starts a turn by itself.
+Nothing reaches GitHub until you submit. Notes between regular assistant conversations wait for
+the next question. A walkthrough agent can wake the selected conversation in the same range.
 
+### Guided reviews
+
+Choose **Walkthrough** in Assistant or press `Shift-W`. The planner groups the selected PRs by
+change. The first block starts in the background. Open any block to review it and prepare the
+next one. **All blocks** returns to the overview without stopping a running review. **Pause agents**
+holds new background work.
+
+Scroll through the diff in any order. **Context** follows the visible code and shows what relies on
+it or why a design choice matters. Click a line to focus on that spot. Expand **Context** to see the
+agent's suggested order, or use `Alt-↓` / `Alt-↑` in the panel to jump between notes. You can mark
+a block reviewed without visiting any notes. In older blocks, choose **Get context notes** to ask
+the agent for them.
+
+A new commit stays outside your review until you choose **Load latest**.
+After loading, the planner checks for indirect effects and assigns related new files to existing
+blocks. Other additions stay in **New files**. Affected agents reassess findings and drafts.
+Feedback-only fixes and mechanical changes keep your review mark. Significant changes reopen the block.
+
+When every block is reviewed or skipped, **Write review summary** asks the planner for a summary per
+PR. In the submit sheet, **Use walkthrough summary** copies it into the PR's summary field, where you
+can edit it. The planner never picks a verdict.
+
+Both panels share the same drafts, suggestions and resolution tools.
+
+Use the model picker to save the current agent, model and effort for future planners or blocks.
 To share language and review criteria across both CLIs, create `review.toml` beside `cache.sqlite`
 in the data directory. All fields are optional. The Markdown path can be absolute or relative to
 that directory. Its contents go to the selected CLI when a new session starts.
@@ -77,7 +106,9 @@ instructions = "review.md"
 ```
 
 Repositories can supply `review_instructions` as a string in `.wispy.toml` on the review base.
-WispyDiff reads only inline text there. The app's approval and access rules still apply.
+WispyDiff reads only inline text there. The app's role, approval and access rules still apply.
+To change the global walkthrough turn limit, set `walkthrough.concurrency` in `prefs.json` while
+the app is closed (1–12, default 3). Assistant has its own slot.
 
 ### Other repositories for the assistant
 

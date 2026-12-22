@@ -14,6 +14,7 @@ rmp-serde = "1"
 rusqlite = { version = "0.40", features = ["bundled"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
 rayon = "1"
+tokio = { version = "1", features = ["rt", "net", "time"] }
 base64 = "0.22"
 tree-sitter = "0.27"
 tree-sitter-highlight = "0.27"

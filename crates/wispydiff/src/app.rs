@@ -612,6 +612,7 @@ impl WispyApp {
         list.push(Command::new("theme", "Change theme…", |_, window, cx| window.dispatch_action(Box::new(OpenThemes), cx)));
         list.push(Command::new("shortcuts", "Keyboard shortcuts", |_, window, cx| window.dispatch_action(Box::new(ShowShortcuts), cx)));
         if s.showing_diff() {
+            list.push(Command::new("walkthrough", "Walkthrough", |_, window, cx| window.dispatch_action(Box::new(crate::diff::Walkthrough), cx)));
             list.push(Command::new("description", "Show the PR description", |_, window, cx| window.dispatch_action(Box::new(ShowDescription), cx)));
         }
         if s.stack.is_some() {

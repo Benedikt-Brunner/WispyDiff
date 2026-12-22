@@ -291,8 +291,24 @@ impl SubmitSheet {
         self.planned_for(number).iter().any(|p| matches!(p.plan, Plan::Outdated))
     }
 
-    fn summary_text(&self, number: u64, cx: &App) -> String {
+    /// What PR `number`'s summary field says.
+    pub fn summary_text(&self, number: u64, cx: &App) -> String {
         self.summaries.get(&number).map(|s| s.read(cx).value().trim().to_string()).unwrap_or_default()
+    }
+
+    /// The planner's summary of this PR, or else its open findings: only those linked to comments
+    /// going out on it belong there. With the label of the link that fills it in.
+    fn walkthrough_summary(&self, number: u64, cx: &App) -> Option<(&'static str, String)> {
+        let panel = self.session.read(cx).walkthrough.current()?;
+        let panel = panel.read(cx);
+        let planner = panel.planner()?;
+        if !planner.prs.contains(&number) || self.submitting || !self.summary_text(number, cx).is_empty() { return None; }
+        if let Some(text) = planner.summaries.get(&number) { return Some(("Use walkthrough summary", text.clone())); }
+        let ids: HashSet<_> = self.planned_for(number).iter().filter(|d| !matches!(d.plan, Plan::Outdated)).map(|d| &d.draft.id).collect();
+        if ids.is_empty() { return None; }
+        let lines: Vec<_> = panel.latest_findings().into_iter().filter(|(_, f)| f.status == "open" && f.draft.as_ref().is_some_and(|id| ids.contains(id)))
+            .map(|(_, f)| format!("- {}", f.title)).collect();
+        (!lines.is_empty()).then(|| ("Use walkthrough findings as summary", lines.join("\n")))
     }
 
     fn has_review_work(&self, number: u64, cx: &App) -> bool {
@@ -817,6 +833,13 @@ impl SubmitSheet {
                             })),
                     ),
             )
+            .when_some(self.walkthrough_summary(number, cx), |d, (label, text)| d.child(
+                link_button(label, cx).id(("walkthrough-summary", index))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !this.submitting && this.summary_text(number, cx).is_empty() {
+                            this.summaries[&number].update(cx, |s, cx| { s.set_value(text.clone(), window, cx); s.focus(window, cx); });
+                        }
+                    })).test_support()))
             .children(summary.map(|s| {
                 Textarea::new(&s).disabled(self.submitting).on_paste(move |item, window, cx| weak.update(cx, |this, cx| this.paste_into_summary(number, item, window, cx)).unwrap_or(false))
             }))

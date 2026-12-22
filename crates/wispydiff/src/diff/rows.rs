@@ -870,6 +870,7 @@ fn code_down(ctx: &CodeContext, lines: &LinesAt, event: &MouseDownEvent, window:
     let extend = event.modifiers.shift;
     let cell_left = lines.cell_left();
     let _ = ctx.weak.update(cx, |this, cx| {
+        if !extend && event.click_count == 1 { this.read_at_click(file, ctx.offset, side, cx); }
         this.selection = None;
         this.drag_cell_left = cell_left;
         if let Some((a, b)) = word {

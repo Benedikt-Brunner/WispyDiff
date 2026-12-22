@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 
+mod claude_desktop;
 mod models;
 mod guidance;
 pub(crate) use guidance::review_guidance;
@@ -23,11 +24,19 @@ pub enum Provider {
 
 impl Provider {
     /// Resolve assistant CLIs as the user's terminal does, even if the desktop PATH
-    /// already contains an older system installation. Explicit test overrides win.
+    /// already contains an older system installation. Explicit test overrides win. Without a
+    /// `claude` there, the Claude desktop app's own copy runs.
     fn command(self) -> Command {
         let binary = self.binary();
         let path = if Path::new(&binary).is_absolute() { None } else { crate::shell_env::interactive_shell_path() };
-        let mut cmd = Command::new(&binary);
+        let desktop = || {
+            let path = path.map(Into::into).or_else(|| std::env::var_os("PATH")).unwrap_or_default();
+            if claude_desktop::on_path(&binary, &path) { None } else { claude_desktop::cli() }
+        };
+        let bundled = if self == Provider::Claude && binary == "claude" { desktop() } else { None };
+        let mut cmd = Command::new(bundled.as_deref().unwrap_or(Path::new(&binary)));
+        // The app updates its copy itself. Left to it, the CLI would install a second one in `~/.local`.
+        if bundled.is_some() { cmd.env("DISABLE_AUTOUPDATER", "1"); }
         if let Some(path) = path { cmd.env("PATH", path); }
         cmd
     }
@@ -166,6 +175,48 @@ mod cli_resolution_tests {
             .output().unwrap();
         assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     }
+
+    #[test]
+    fn claude_desktop_copy_runs_without_a_claude_in_the_shell() {
+        if let Ok(expected) = std::env::var("WISPY_RESOLUTION_CHILD") {
+            let ask = Ask { provider: Provider::Claude, model: None, effort: None,
+                prompt: String::new(), resume: None, tools: None, add_dirs: Vec::new() };
+            for mut cmd in [command(&ask, &std::env::temp_dir()), sign_in_command(Provider::Claude)] {
+                let output = cmd.output().unwrap();
+                assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = |path: PathBuf, text: String| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("#!/bin/sh\nprintf \"{text}\"\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let path = dir.path().join("terminal");
+        let shell = dir.path().join("shell");
+        script(shell.clone(), format!("__WISPY_PATH__{}__WISPY_PATH__", path.display()));
+        let run = |expected: &str| {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "assistant::cli_resolution_tests::claude_desktop_copy_runs_without_a_claude_in_the_shell", "--nocapture"])
+                .env("WISPY_RESOLUTION_CHILD", expected)
+                .env_remove("WISPY_CLAUDE_BIN").env_remove("XDG_CONFIG_HOME").env_remove("DISABLE_AUTOUPDATER")
+                .env("HOME", dir.path()).env("SHELL", &shell).env("PATH", &path)
+                .output().unwrap();
+            assert!(output.status.success(), "{expected}: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        };
+        let desktop = claude_desktop::folder(dir.path(), None);
+        // Versions compare as numbers, and one still being downloaded has nothing to run yet.
+        script(desktop.join("2.1.99/claude"), "old".into());
+        script(desktop.join("2.1.354/0c55b4b2/claude"), "newest, updates off: $DISABLE_AUTOUPDATER".into());
+        std::fs::create_dir_all(desktop.join("2.1.355/77aa")).unwrap();
+        std::fs::create_dir_all(desktop.join(".not-empty")).unwrap();
+        run("newest, updates off: 1");
+        script(desktop.join("2.1.356/claude.app/Contents/MacOS/claude"), "bundle, updates off: $DISABLE_AUTOUPDATER".into());
+        run("bundle, updates off: 1");
+        script(path.join("claude"), "terminal, updates off: $DISABLE_AUTOUPDATER".into());
+        run("terminal, updates off:");
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -252,7 +303,8 @@ pub fn run(ask: &Ask, cwd: &Path, mut on_event: impl FnMut(&AssistantEvent)) -> 
     use std::io::Write;
     let mut child = command(ask, cwd).spawn().map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => {
-            crate::Error::Assistant(format!("`{}` not found — is it installed and on your shell's PATH?", ask.provider.binary()))
+            let or = if ask.provider == Provider::Claude { ", or is the Claude desktop app set up for Claude Code" } else { "" };
+            crate::Error::Assistant(format!("`{}` not found — is it installed and on your shell's PATH{or}?", ask.provider.binary()))
         }
         _ => e.into(),
     })?;
@@ -513,6 +565,8 @@ pub fn first_prompt(context: &Context, lines: &[Selection], question: &str) -> S
          and questions for the author, use `suggest_draft_comment` for the reviewer to accept or dismiss. Investigate \
          the reviewer's questions; they aren't consent to comment. Put each comment on the PR where it fits best: \
          the one that introduced the code, even outside the PRs in view. Nothing reaches GitHub until the reviewer submits the review.\n\n\
+         Learn what a PR is meant to do from its description and comments with `read_pull_request`, and from the issues it closes or \
+         mentions with `read_issue`, whenever the intent matters to your answer.\n\n\
          Use `list_review_threads` to check existing GitHub feedback relevant to your review. Read the replies and verify the current code. \
          If the entire concern is fixed, queue `resolve_thread`. If it looks fixed but you can't confirm it, use `suggest_resolution` \
          with one sentence explaining what remains uncertain. Leave unaddressed or partially addressed threads alone. An outdated anchor alone is not evidence of a fix.\n\n\
@@ -819,10 +873,109 @@ pub struct Message {
     pub lines: Vec<Selection>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum WalkthroughRole {
+    Planner,
+    /// Zero-based index into the plan in reading order.
+    Block { plan: WalkthroughPlan, index: usize },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WalkthroughPlan {
+    pub goal: String,
+    pub blocks: Vec<WalkthroughBlock>,
+    pub excluded: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub exclusion_reasons: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PlanChange {
+    pub id: String,
+    pub reason: String,
+    pub plan: WalkthroughPlan,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WalkthroughBlock {
+    pub title: String,
+    pub description: String,
+    pub files: Vec<WalkthroughLocation>,
+}
+
+/// One non-local fact can matter at several places in the diff.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReadingNote {
+    pub title: String,
+    pub context: String,
+    pub locations: Vec<WalkthroughLocation>,
+}
+
+/// Plain paths keep existing whole-file plans readable.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WalkthroughLocation {
+    File(String),
+    Lines { path: String, side: crate::github::Side, start_line: u32, end_line: u32 },
+}
+
+impl WalkthroughLocation {
+    pub(crate) fn covers(&self, stop: &Self) -> bool {
+        self.path() == stop.path() && match (self, stop) {
+            (Self::File(_), _) => true,
+            (Self::Lines { side, start_line, end_line, .. }, Self::Lines { side: s, start_line: a, end_line: b, .. }) => {
+                side == s && start_line <= a && b <= end_line
+            }
+            _ => false,
+        }
+    }
+
+    pub fn path(&self) -> &str {
+        match self {
+            Self::File(path) | Self::Lines { path, .. } => path,
+        }
+    }
+}
+
+impl Thread {
+    pub(crate) fn block_id(&self, index: usize) -> String {
+        // Planners cached before block IDs existed have an immutable address per slot until revised.
+        self.block_ids.get(index).cloned().unwrap_or_else(|| format!("{}:{index}", self.id))
+    }
+}
+
+impl WalkthroughRole {
+    pub(crate) fn instructions(&self) -> crate::Result<String> {
+        match self {
+            Self::Planner => Ok("You are the review walkthrough planner. Read every PR in view with `read_pull_request`, and the issues it closes or mentions with `read_issue`. Identify the intended behavior from them. \
+                Cite sources (link the issue if known), flag missing evidence and prefer the reviewer's latest analysis to bot triage. \
+                Check existing drafts and inspect the full net diff, including deletions, tests and leftover code, regardless of commits or filters. \
+                Use the fewest independently reviewable blocks. One block is enough for one behavior. Keep related methods, callers and their tests together. \
+                Never split a method or function across blocks, even when separate hunks or both sides of the diff change it. Merge blocks that need the same method. \
+                Call `set_plan` with the goal, uniquely titled blocks in reading order, one or two sentences of scope per block, and ordered locations. \
+                Assign whole files by path, production before tests. Only use ranges from `file_diff` when a file contains independent changes. Include each affected method in full. \
+                List any excluded path once in excluded with its reason in exclusion_reasons. Correct any validation errors. \
+                Stop at the overview; don't review the blocks yet. For revisions use `propose_plan_change` unless the reviewer explicitly instructed that exact change. \
+                For an explicit instruction, call `set_plan` with the current reviewer message ID from read_conversation or the delegated original_message_id after checking original_text. Questions are not instructions.".into()),
+            Self::Block { plan, index } => {
+                let block = plan.blocks.get(*index).ok_or_else(|| crate::Error::Assistant("no such walkthrough block".into()))?;
+                Ok(format!("You are reviewing walkthrough block {}: {}. Whole plan in reading order: {}\n\
+                    Review the full assignment with `file_diff`. Trace real callers, downstream consumers, tests and constraints beyond the diff. Use `set_locations` for the few facts a reader cannot see in the code itself. \
+                    Check `list_findings` and existing drafts before commenting. Record new evidence with `update_finding`, linking the comment ref or proposal ID. Do not repeat dismissed feedback without new evidence. \
+                    In chat, lead with why the change matters to those callers or which constraint explains the design. Skip code narration. Cite evidence and distinguish inferred intent from documented reasons. Follow with numbered findings and recommendations if any. \
+                    Verify against primary sources and reachable paths. Distinguish introduced problems, widened exposure, pre-existing issues, mitigations and cleared suspicions.",
+                    index + 1, block.title, serde_json::to_string(plan).expect("serializable walkthrough plan")))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentMessage {
     #[serde(skip)]
     pub seq: i64,
+    #[serde(default)]
+    pub(crate) chains: Vec<String>,
     pub sender: String,
     pub recipient: String,
     pub text: String,
@@ -845,6 +998,43 @@ pub struct Thread {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walkthrough: Option<WalkthroughRole>,
+    /// Head of the range when this walkthrough thread started, even after follow-ups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walkthrough_head: Option<String>,
+    #[serde(default)]
+    pub previous_head: Option<String>,
+    #[serde(default)]
+    pub assessment: Option<BlockAssessment>,
+    #[serde(default)]
+    pub revised: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<Finding>,
+    /// Block IDs whose assignments need another look on this head.
+    #[serde(default)]
+    pub changed_blocks: Vec<String>,
+    /// Newly added paths the planner may distribute without regrouping existing work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload_scope: Option<Vec<String>>,
+    /// Pre-note walkthroughs can still resume at the saved anchor until notes are generated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locations: Vec<WalkthroughLocation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading_notes: Option<Vec<ReadingNote>>,
+    /// Latest validated plan published by this planner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<WalkthroughPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_change: Option<PlanChange>,
+    /// Review summaries this planner wrote for the loaded head, by PR number.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub summaries: std::collections::BTreeMap<u64, String>,
+    /// Reserved thread IDs for the planner's blocks, in plan order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_ids: Vec<String>,
     /// The lines of its first question, in conversations from before lines were attached to any
     /// question (see `anchors`).
     pub selection: Option<ThreadAnchor>,
@@ -868,6 +1058,31 @@ pub struct Thread {
     /// What its assistant was last told about the other repositories.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contexts: Vec<SeenContext>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BlockAssessment {
+    pub impact: Impact,
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Impact {
+    FeedbackApplied,
+    Mechanical,
+    NoImpact,
+    NeedsReview,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Finding {
+    pub id: String,
+    pub title: String,
+    pub evidence: String,
+    pub status: String,
+    pub draft: Option<String>,
+    pub at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

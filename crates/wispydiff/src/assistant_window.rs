@@ -1,7 +1,6 @@
-//! The assistant in a window of its own ("pop out" in its sidebar). It shows the assistant panel of
-//! the stack in view in the main window, following it to another range, stack or repo; "dock"
-//! puts it back into the diff's sidebar. Where it's shown is remembered; closing the window hides
-//! it until `a` opens it again. It closes with the main window. It opens where it was last: size,
+//! Assistant and Walkthrough can each pop out into their own window. Each follows the main
+//! window to another range, stack or repo; "dock" puts it back into the diff's sidebar.
+//! Each closes with the main window and opens where it was last: size,
 //! maximized or full screen, and (where the platform lets an app place its windows, not on
 //! Wayland) position and display.
 
@@ -10,11 +9,12 @@ use gpui_kit::prelude::*;
 use gpui_kit::{div, point, px, size, AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, Render, Subscription, WeakEntity, Window, WindowBounds, WindowOptions};
 use serde::{Deserialize, Serialize};
 
-use crate::diff::assistant::AssistantPanel;
+use crate::diff::assistant::{AssistantPanel, Panels};
 use crate::session::Session;
 use crate::ui::{palette, u};
 
 pub struct AssistantWindow {
+    kind: Kind,
     session: WeakEntity<Session>,
     panel: Option<Entity<AssistantPanel>>,
     /// Where the window is, kept as it moves (remembered when it closes).
@@ -22,7 +22,41 @@ pub struct AssistantWindow {
     _subscriptions: Vec<Subscription>,
 }
 
-const PLACEMENT: &str = "assistant.windowPlacement";
+#[derive(Clone, Copy)]
+enum Kind {
+    Assistant,
+    Walkthrough,
+}
+
+impl Kind {
+    fn panels(self, session: &Session) -> &Panels {
+        match self {
+            Self::Assistant => &session.assistant,
+            Self::Walkthrough => &session.walkthrough,
+        }
+    }
+
+    fn panels_mut(self, session: &mut Session) -> &mut Panels {
+        match self {
+            Self::Assistant => &mut session.assistant,
+            Self::Walkthrough => &mut session.walkthrough,
+        }
+    }
+
+    fn placement_key(self) -> &'static str {
+        match self {
+            Self::Assistant => "assistant.windowPlacement",
+            Self::Walkthrough => "walkthrough.windowPlacement",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Assistant => "Assistant",
+            Self::Walkthrough => "Walkthrough",
+        }
+    }
+}
 
 /// Where the window was: its bounds (when maximized or full screen, the ones it returns to), its
 /// state, and its display.
@@ -75,9 +109,17 @@ impl Placement {
 
 /// Opens the assistant's window (or brings it to the front), its question box focused.
 pub fn show(session: Entity<Session>, cx: &mut App) {
-    if let Some(handle) = session.read(cx).assistant.window {
+    show_window(Kind::Assistant, session, cx);
+}
+
+pub fn show_walkthrough(session: Entity<Session>, cx: &mut App) {
+    show_window(Kind::Walkthrough, session, cx);
+}
+
+fn show_window(kind: Kind, session: Entity<Session>, cx: &mut App) {
+    if let Some(handle) = kind.panels(session.read(cx)).window {
         let shown = handle.update(cx, |_, window, cx| {
-            if let Some(panel) = session.read(cx).assistant.current() {
+            if let Some(panel) = kind.panels(session.read(cx)).current() {
                 panel.update(cx, |p, cx| {
                     p.rehome(window, true, cx);
                     p.focus_question(window, cx);
@@ -90,7 +132,7 @@ pub fn show(session: Entity<Session>, cx: &mut App) {
         }
     }
     let weak = session.downgrade();
-    let (bounds, display_id) = match crate::settings::get::<Placement>(cx, PLACEMENT) {
+    let (bounds, display_id) = match crate::settings::get::<Placement>(cx, kind.placement_key()) {
         Some(placement) => placement.restore(cx),
         None => (WindowBounds::Windowed(Bounds::centered(None, size(px(520.), px(860.)), cx)), None),
     };
@@ -103,26 +145,34 @@ pub fn show(session: Entity<Session>, cx: &mut App) {
             ..TitleBar::window_options()
         },
         |window, cx| {
-            window.set_window_title("WispyDiff Assistant");
-            let view = cx.new(|cx| AssistantWindow::new(weak, window, cx));
+            window.set_window_title(&format!("WispyDiff {}", kind.title()));
+            let view = cx.new(|cx| AssistantWindow::new(kind, weak, window, cx));
             cx.new(|cx| Root::new(view, window, cx))
         },
     );
     if let Ok(handle) = opened {
         let handle: AnyWindowHandle = handle.into();
-        session.update(cx, |s, _| s.assistant.window = Some(handle));
+        session.update(cx, |s, _| kind.panels_mut(s).window = Some(handle));
     }
 }
 
 /// Closes the assistant's window, if it's open.
 pub fn close(session: &Entity<Session>, cx: &mut App) {
-    if let Some(handle) = session.update(cx, |s, _| s.assistant.window.take()) {
+    close_window(Kind::Assistant, session, cx);
+}
+
+pub fn close_walkthrough(session: &Entity<Session>, cx: &mut App) {
+    close_window(Kind::Walkthrough, session, cx);
+}
+
+fn close_window(kind: Kind, session: &Entity<Session>, cx: &mut App) {
+    if let Some(handle) = session.update(cx, |s, _| kind.panels_mut(s).window.take()) {
         let _ = handle.update(cx, |_, window, _| window.remove_window());
     }
 }
 
 impl AssistantWindow {
-    fn new(session: WeakEntity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(kind: Kind, session: WeakEntity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = Vec::new();
         if let Some(session) = session.upgrade() {
             // The stack in view changes in the session (a new viewer attaches its repo's panel).
@@ -131,14 +181,20 @@ impl AssistantWindow {
         subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| this.placement = Placement::of(window, cx)));
         subscriptions.push(cx.on_release(|this: &mut Self, cx| {
             if crate::settings::available(cx) {
-                crate::settings::set(cx, PLACEMENT, this.placement.clone());
+                crate::settings::set(cx, this.kind.placement_key(), this.placement.clone());
             }
             if let Some(session) = this.session.upgrade() {
-                session.update(cx, |s, _| s.assistant.window = None);
+                let closed = session.update(cx, |s, _| this.kind.panels_mut(s).window.take().is_some());
+                // Docking already cleared the window handle and keeps the selected scope.
+                if closed && matches!(this.kind, Kind::Walkthrough) {
+                    if let Some(panel) = &this.panel {
+                        panel.update(cx, |_, cx| cx.emit(crate::diff::assistant::AssistantPanelEvent::ScopeBlock(None)));
+                    }
+                }
             }
         }));
         let placement = Placement::of(window, cx);
-        let mut this = AssistantWindow { session, panel: None, placement, _subscriptions: subscriptions };
+        let mut this = AssistantWindow { kind, session, panel: None, placement, _subscriptions: subscriptions };
         this.sync(window, cx);
         if let Some(panel) = &this.panel {
             panel.update(cx, |p, cx| p.focus_question(window, cx));
@@ -149,7 +205,7 @@ impl AssistantWindow {
     /// Shows the panel of the stack in view.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.upgrade() else { return };
-        let panel = session.read(cx).assistant.current();
+        let panel = self.kind.panels(session.read(cx)).current();
         if panel == self.panel {
             return;
         }
@@ -170,9 +226,10 @@ impl Render for AssistantWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx).clone();
         let repo = self.session.upgrade().and_then(|s| s.read(cx).repo());
+        let name = self.kind.title();
         let title = match (&self.panel, repo) {
-            (Some(panel), Some(repo)) => format!("Assistant · {repo} {}", panel.read(cx).view_label()),
-            _ => "Assistant".to_string(),
+            (Some(panel), Some(repo)) => format!("{name} · {repo} {}", panel.read(cx).view_label()),
+            _ => name.to_string(),
         };
         div()
             .relative()
@@ -192,7 +249,10 @@ impl Render for AssistantWindow {
                     .justify_center()
                     .text_size(u(13.))
                     .text_color(p.fg_muted)
-                    .child("Open a PR to ask about it.")
+                    .child(match self.kind {
+                        Kind::Assistant => "Open a PR to ask about it.",
+                        Kind::Walkthrough => "Open a PR to start a walkthrough.",
+                    })
                     .into_any_element(),
             })
             .children(Root::render_notification_layer(window, cx))

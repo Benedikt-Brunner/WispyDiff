@@ -372,7 +372,7 @@ pub fn panel(width: f32, cx: &App) -> gpui_kit::Stateful<Div> {
 // ---------- assets ----------
 
 // Lucide icons gpui-kit doesn't embed by default (its `default-icons.txt`): unlisted ones load as nothing.
-gpui_kit::assets::icon_assets!(ExtraIcons, [PictureInPicture2, StepBack, StepForward, Trash, X]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [Activity, Clock, FastForward, PictureInPicture2, RefreshCw, StepBack, StepForward, Trash, X]);
 
 /// The app's own assets (the logo), the extra Lucide icons, plus gpui-kit's icons.
 pub struct Assets;
@@ -505,7 +505,7 @@ mod tests {
     // gpui-kit embeds only some Lucide icons; any other path loads as nothing and draws blank.
     #[test]
     fn every_icon_the_app_draws_loads() {
-        for icon in ["close", "panel-right", "pause", "picture-in-picture-2", "play", "plus", "step-back", "step-forward", "trash", "x"] {
+        for icon in ["activity", "clock", "close", "fast-forward", "panel-right", "pause", "picture-in-picture-2", "play", "plus", "refresh-cw", "step-back", "step-forward", "trash", "x"] {
             let path = format!("icons/{icon}.svg");
             assert!(Assets.load(&path).unwrap().is_some(), "{path} is not embedded");
         }

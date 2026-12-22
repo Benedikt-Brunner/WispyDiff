@@ -416,8 +416,12 @@ impl Inbox {
     }
 
     fn progress_badges(label: &str, progress: Option<&PrProgress>, cx: &App) -> Vec<gpui_kit::AnyElement> {
-        let Some(p) = progress else { return Vec::new() };
         let mut out = Vec::new();
+        if let Some(count) = settings::get::<String>(cx, &format!("walkthrough.inbox.{label}")) {
+            let badge = status_badge(format!("Walkthrough {count}"), BadgeKind::Plain, cx);
+            out.push(with_tip(badge.flex_none(), format!("walkthrough-{label}"), "Reviewed blocks in the last walkthrough covering this PR").into_any_element());
+        }
+        let Some(p) = progress else { return out };
         if let Some(review) = &p.review {
             let mut text = review_label(review);
             if p.changed_since_review {

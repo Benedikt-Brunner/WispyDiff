@@ -166,6 +166,9 @@ fn reads_any_file_of_the_head_and_locates_head_lines_in_a_view() {
     let file = view.summary.files.iter().position(|f| f.path == "src/Allocator.php").unwrap();
     let changed = locate_new_line(&view, file, 6).unwrap();
     assert!(changed.unified.is_some() && changed.split.is_some());
+    let removed = wispy_core::anchors::locate_line(&view, file, wispy_core::github::Side::Left, 6).unwrap();
+    assert_eq!(removed.unified.unwrap() + 1, changed.unified.unwrap());
+    assert_eq!(removed.split, changed.split);
     let far = locate_new_line(&view, file, 1).unwrap();
     assert_eq!(far.unified, None, "line 1 is outside the hunk's context");
     assert_eq!(far.split, Some(1));

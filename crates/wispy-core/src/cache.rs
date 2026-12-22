@@ -112,6 +112,10 @@ impl Cache {
                  feedback TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS decisions_to ON proposal_decisions(recipient);
+             CREATE TABLE IF NOT EXISTS agent_turns (
+                 chain TEXT PRIMARY KEY,
+                 turns INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS app_state (
                  key TEXT PRIMARY KEY,
                  data TEXT NOT NULL
@@ -438,10 +442,15 @@ impl Cache {
     }
 
     pub(crate) fn enqueue(&self, message: &AgentMessage) -> Result<()> {
+        Self::insert_mail(&self.conn(), message)
+    }
+
+    fn insert_mail(conn: &rusqlite::Connection, message: &AgentMessage) -> Result<()> {
         let data = serde_json::to_string(message).map_err(Error::codec)?;
-        self.conn().execute(
-            "INSERT INTO agent_messages (sender, recipient, data) VALUES (?1, ?2, ?3)",
-            params![message.sender, message.recipient, data],
+        conn.execute(
+            "INSERT INTO agent_messages (sender, recipient, data) SELECT ?1, ?2, ?3
+             WHERE NOT ?4 OR NOT EXISTS (SELECT 1 FROM agent_messages WHERE sender = ?1 AND recipient = ?2)",
+            params![message.sender, message.recipient, data, message.sender.starts_with("revision:") || message.sender.starts_with("github:")],
         )?;
         Ok(())
     }
@@ -457,6 +466,20 @@ impl Cache {
             messages.push(serde_json::from_str(&row.get::<_, String>(1)?).map_err(Error::codec)?);
         }
         Ok((through, messages))
+    }
+
+    /// Count branches of the same conversation together, even if two recipients wake at once.
+    pub(crate) fn reserve_followup(&self, chains: &[String]) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for chain in chains {
+            if tx.execute("INSERT INTO agent_turns (chain, turns) VALUES (?1, 1)
+                ON CONFLICT(chain) DO UPDATE SET turns = turns + 1 WHERE turns < 5", [chain])? == 0 {
+                return Ok(false);
+            }
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     pub(crate) fn load_mail(&self, thread: &mut crate::assistant::Thread) -> Result<()> {
@@ -475,7 +498,52 @@ impl Cache {
     }
 
     pub fn put_assistant_thread(&self, thread: &crate::assistant::Thread) -> Result<()> {
-        self.save_turn(thread, 0, 0)
+        self.save_turn(thread, 0, 0, &[])
+    }
+
+    pub(crate) fn archive_walkthrough(&self, threads: &[crate::assistant::Thread]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for t in threads {
+            let data = serde_json::to_string(t).map_err(Error::codec)?;
+            tx.execute("UPDATE assistant_threads SET data = ?2 WHERE id = ?1", params![t.id, data])?;
+            for id in std::iter::once(&t.id).chain(&t.block_ids) {
+                tx.execute("UPDATE agent_messages SET delivered = 1 WHERE recipient = ?1 OR sender = ?1", [id])?;
+                tx.execute("DELETE FROM proposal_decisions WHERE recipient = ?1", [id])?;
+            }
+        }
+        // A turn interrupted before its transcript was saved may still have written proposals.
+        if let Some(first) = threads.first() {
+            let archived: std::collections::HashSet<_> = threads.iter().map(|t| &t.id).collect();
+            let mut stmt = tx.prepare("SELECT data FROM drafts WHERE repo = ?1")?;
+            let rows = stmt.query_map([&first.repo], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for data in rows {
+                let mut draft: Draft = serde_json::from_str(&data).map_err(Error::codec)?;
+                if draft.status == DraftStatus::Suggested && draft.auto_owner.as_ref().is_some_and(|id| archived.contains(id)) {
+                    tx.execute("DELETE FROM drafts WHERE id = ?1", [&draft.id])?;
+                } else if draft.change.as_ref().is_some_and(|c| archived.contains(&c.author)) {
+                    draft.change = None;
+                    Self::write_draft(&tx, &draft)?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn advance_walkthroughs(&self, threads: &[crate::assistant::Thread], notices: &[AgentMessage]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for thread in threads {
+            let data = serde_json::to_string(thread).map_err(Error::codec)?;
+            tx.execute("UPDATE assistant_threads SET data = ?2 WHERE id = ?1", params![thread.id, data])?;
+            for id in std::iter::once(&thread.id).chain(&thread.block_ids) {
+                tx.execute("DELETE FROM agent_messages WHERE recipient = ?1 AND (sender LIKE 'revision:%' OR (sender LIKE 'loaded:%' AND delivered = 0))", [id])?;
+            }
+        }
+        for notice in notices { Self::insert_mail(&tx, notice)?; }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Kept separate from the mailbox: a reviewer decision never schedules a turn.
@@ -494,7 +562,7 @@ impl Cache {
     }
 
     /// Acknowledge only the batch this turn saw, atomically with its answer.
-    pub(crate) fn save_turn(&self, thread: &crate::assistant::Thread, through: i64, decisions_through: i64) -> Result<()> {
+    pub(crate) fn save_turn(&self, thread: &crate::assistant::Thread, through: i64, decisions_through: i64, notices: &[AgentMessage]) -> Result<()> {
         let data = serde_json::to_string(thread).map_err(Error::codec)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -508,24 +576,21 @@ impl Cache {
         if decisions_through > 0 {
             tx.execute("DELETE FROM proposal_decisions WHERE recipient = ?1 AND seq <= ?2", params![thread.id, decisions_through])?;
         }
+        for notice in notices { Self::insert_mail(&tx, notice)?; }
         tx.commit()?;
         Ok(())
     }
 
     pub fn assistant_thread(&self, id: &str) -> Result<Option<crate::assistant::Thread>> {
-        // A development build can share this cache. Never resume its specialized sessions
-        // as ordinary chats: saving the next turn would discard their role and progress.
-        let data: Option<String> = self.reader()?.query_row(
-            "SELECT data FROM assistant_threads WHERE id = ?1 AND json_extract(data, '$.walkthrough') IS NULL",
-            [id], |row| row.get(0),
-        ).optional()?;
+        let data: Option<String> =
+            self.reader()?.query_row("SELECT data FROM assistant_threads WHERE id = ?1", [id], |row| row.get(0)).optional()?;
         data.map(|d| serde_json::from_str(&d).map_err(Error::codec)).transpose()
     }
 
     /// A repo's assistant threads, oldest first.
     pub fn assistant_threads(&self, repo: &str) -> Result<Vec<crate::assistant::Thread>> {
         let conn = self.reader()?;
-        let mut statement = conn.prepare("SELECT data FROM assistant_threads WHERE repo = ?1 AND json_extract(data, '$.walkthrough') IS NULL")?;
+        let mut statement = conn.prepare("SELECT data FROM assistant_threads WHERE repo = ?1")?;
         let rows = statement.query_map([repo], |row| row.get::<_, String>(0))?;
         let mut threads: Vec<crate::assistant::Thread> = Vec::new();
         for data in rows {

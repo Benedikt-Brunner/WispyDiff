@@ -34,6 +34,72 @@ def main(provider):
         answer = comments(provider, args, prompt, question.endswith(":wait"))
     if question == "revise":
         answer = revise(provider, args)
+    if question == "Plan this walkthrough.":
+        files = changed_files(prompt)
+        split = max(1, len(files) // 2)
+        blocks = [{"title": "First part", "description": "Check the **initial changes** against [the issue](https://example.test/issues/42).", "files": files[:split]}]
+        if files[split:]:
+            blocks.append({"title": "Second part", "description": "Check the remaining changes.", "files": files[split:]})
+        tools = Tools(provider, args)
+        _, diff = tools.call("file_diff", {"path": files[0]})
+        for start, count in hunks(diff):
+            if count > 1:
+                blocks[0]["files"][:1] = [
+                    {"path": files[0], "side": "RIGHT", "start_line": start, "end_line": start + 1},
+                    {"path": files[0], "side": "RIGHT", "start_line": start + 1, "end_line": start + 1},
+                ]
+                break
+        tools.call("set_plan", {
+            "goal": "[Issue #42](https://example.test/issues/42) requests **capacity checks**. Review the `warehouse` changes.",
+            "blocks": blocks,
+            "excluded": [],
+        })
+        answer = "Plan ready."
+    if question.startswith("Write the review summary"):
+        tools = Tools(provider, args)
+        tools.call("list_findings", {})
+        prs = [a["prs"] for a in json.loads(tools.call("list_agents", {})[1]) if a["current"]][0]
+        tools.call("set_summaries", {"summaries": [{"pr": pr, "text": f"The **capacity checks** in #{pr} hold up. Please cover the edge case before merging."} for pr in prs]})
+        answer = "Summary ready."
+    if question == "Review this block.":
+        tools = Tools(provider, args)
+        match = re.search(r"reviewing walkthrough block (\d+): .*?Whole plan in reading order: (.*)", prompt)
+        files = json.loads(match[2])["blocks"][int(match[1]) - 1]["files"]
+        notes = [{"title": "Capacity includes reserved stock",
+                  "context": "The **pick list** reserves stock before checkout. [Issue #42](https://example.test/issues/42) counts those reservations against the bin limit.",
+                  "locations": files[:1] + files[2:3]}]
+        if len(files) > 1:
+            notes.append({"title": "Why equality matters",
+                          "context": "The import job fills a bin to its **exact limit** in a single batch. Rejecting equality would reject the last item.",
+                          "locations": files[1:2] + files[3:4]})
+        tools.call("set_locations", {"notes": notes})
+        tools.call("suggest_draft_comment", {
+            "path": changed_files(prompt)[-1], "body": "Check this edge case.",
+        })
+        answer = "Review ready."
+    if "Automatic follow-up, no new reviewer instruction." in prompt:
+        mail = json.loads(prompt.splitlines()[0].split(": ", 1)[1])
+        answer = f"Assessed {len(mail)} updates."
+        if any(m["sender"].startswith("loaded:") for m in mail):
+            tools = Tools(provider, args)
+            ok, patch = tools.call("inspect_delta", {})
+            if "New paths (JSON):" in prompt:
+                tools.call("replan_after_reload", {"assignments": {}, "affected": ["First part"]})
+            else:
+                tools.call("list_findings", {})
+                tools.call("list_drafts", {})
+                impact, reason = "needs_review", "The patch adds new behavior."
+                if ok and "+New review scope" in patch:
+                    impact, reason = "no_impact", "Only the notes changed."
+                elif ok and "+Requested fix" in patch:
+                    impact, reason = "feedback_applied", "Only the requested guard changed."
+                elif ok and "+Renamed variable" in patch:
+                    impact, reason = "mechanical", "Only a local variable changed names."
+                tools.call("assess_block", {"impact": impact, "reason": reason})
+        if mail[0]["text"] == "relay":
+            Tools(provider, args).call("send_message", {
+                "agent_id": mail[0]["sender"], "text": "relay", "intent": "information",
+            })
     if question.startswith("say:"):
         answer = question[len("say:"):].replace("\\n", "\n")
 

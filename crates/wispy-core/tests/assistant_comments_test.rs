@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use serde_json::json;
 use support::{pull_request, OriginRepo};
-use wispy_core::assistant::{AssistantEvent, CommentAction, Provider};
+use wispy_core::assistant::{AssistantEvent, CommentAction, Provider, WalkthroughRole};
 use wispy_core::cache::Cache;
 use wispy_core::drafts::DraftKind;
 use wispy_core::github::{GitHubClient, Side};
@@ -280,6 +280,28 @@ fn adds_the_assistants_comments_on_the_prs_their_lines_belong_to_then_edits_them
         ask(&agent.id, json!([["list_drafts", {}]]));
         assert!(!last_prompt(log.path()).contains("Reviewer accepted"));
     }
+
+    // The planner's open proposals retire with it, not the reviewer's underlying draft.
+    let steps = json!([
+        add("src/Order.php", Some((6, 6)), "keep this"),
+        ["propose_draft_change", {"ref":"d1", "action":"delete", "reason":"Fixed"}],
+        ["suggest_draft_comment", {"path":"src/Order.php", "body":"check this"}],
+        ["suggest_draft_comment", {"path":"src/Order.php", "body":"dismiss this"}],
+    ]);
+    let new = NewThread { provider: Provider::Codex, model: None, effort: None, hidden: vec![] };
+    let planner = service.ask_walkthrough(&snapshot, (0, 1), None, Some(new), &[], &format!("tools:{steps}"), WalkthroughRole::Planner, |_| {}).unwrap();
+    let comments = &planner.messages.last().unwrap().comments;
+    assert_eq!(comments[1].draft.as_ref(), Some(&draft.id));
+    let suggestion = comments[2].draft.as_ref().unwrap();
+    service.delete_draft(comments[3].draft.as_ref().unwrap()).unwrap();
+    let idle = service.follow_up_mail(&snapshot, (0, 1), &planner.id, |_| {}).unwrap();
+    assert_eq!(idle.messages, planner.messages);
+    service.archive_walkthrough(&planner.id).unwrap();
+    let shown = service.shown_drafts(&snapshot).unwrap();
+    assert!(!shown.iter().any(|s| s.draft.id == *suggestion));
+    let kept = &shown.iter().find(|s| s.draft.id == draft.id).unwrap().draft;
+    assert!(kept.change.is_none());
+    assert_eq!(kept.body, "keep this");
 }
 
 fn fake(name: &str) -> PathBuf {

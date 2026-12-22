@@ -58,6 +58,7 @@ pub struct Session {
     pub hidden_comment_prs: indexmap::IndexSet<String>,
     /// The assistant's panels (per repo), alive while the window is.
     pub assistant: crate::diff::assistant::Panels,
+    pub walkthrough: crate::diff::assistant::Panels,
     pub ignore_patterns: Vec<String>,
     ignore: GlobMatcher,
     pub drafts: Vec<ShownDraft>,
@@ -74,6 +75,8 @@ pub struct Session {
     /// The newer version the user chose to ignore (no more warnings for it).
     dismissed_version: Option<String>,
     checking: bool,
+    loading_revision: bool,
+    pub(crate) loaded_revision: Option<String>,
     /// The stack bar's anchor for shift-click (a single PR picked another way becomes it).
     chip_anchor: usize,
     _listener: Task<()>,
@@ -158,6 +161,7 @@ impl Session {
             hide_mechanical,
             hidden_comment_prs: settings::list(cx, "hiddenCommentPrs").into_iter().collect(),
             assistant: Default::default(),
+            walkthrough: Default::default(),
             ignore_patterns: Vec::new(),
             ignore: GlobMatcher::new(&[]),
             drafts: Vec::new(),
@@ -170,6 +174,8 @@ impl Session {
             newer_keys: None,
             dismissed_version: None,
             checking: false,
+            loading_revision: false,
+            loaded_revision: None,
             chip_anchor: 0,
             _listener: listener,
         };
@@ -178,8 +184,8 @@ impl Session {
         // The window is gone (the app quits): its background work stops too.
         cx.on_release(|session, cx| {
             session.backend.shut_down();
-            // The assistant's own window goes with the main window.
-            if let Some(handle) = session.assistant.window.take() {
+            // Both pop-outs go with the main window.
+            for handle in [session.assistant.window.take(), session.walkthrough.window.take()].into_iter().flatten() {
                 cx.defer(move |cx| {
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
                 });
@@ -292,6 +298,7 @@ impl Session {
                     Ok(Refreshed::Moved(fresh)) => {
                         this.newer = Some(*fresh);
                         this.update_newer_keys(cx);
+                        this.refresh_mail(stack_id, cx);
                         cx.notify();
                     }
                     // The same commits: take the PRs' other details (title, auto-merge, …) as they are now.
@@ -309,13 +316,14 @@ impl Session {
     }
 
     fn check_for_new_commits(&mut self, cx: &mut Context<Self>) {
-        if self.checking {
+        if self.checking || self.loading_revision {
             return;
         }
         let Some(stack) = &self.stack else { return };
         let (label, id) = (pr_label(&stack.prs[stack.focus]), stack.stack_id.clone());
         self.checking = true;
         self.refresh(label, id, cx);
+        if self.walkthrough.current().is_some() { self.load_threads(true, cx); }
     }
 
     /// Shows a stack (just opened, or the newer version).
@@ -348,9 +356,31 @@ impl Session {
     }
 
     pub fn load_newer(&mut self, cx: &mut Context<Self>) {
-        if let Some(newer) = self.newer.take() {
-            self.show(newer, cx);
-        }
+        if self.loading_revision { return; }
+        let (Some(old), Some(new)) = (&self.stack, &self.newer) else { return };
+        let ids = (old.stack_id.clone(), new.stack_id.clone());
+        let task = self.backend.advance_walkthroughs(old.snapshot.clone(), new.snapshot.clone());
+        self.loading_revision = true;
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading_revision = false;
+                if this.stack.as_ref().map(|s| &s.stack_id) != Some(&ids.0) || this.newer.as_ref().map(|s| &s.stack_id) != Some(&ids.1) { return; }
+                if let Err(error) = result {
+                    this.error = Some(error);
+                    cx.notify();
+                    return;
+                }
+                let range = this.newer_range();
+                let newer = this.newer.take().unwrap();
+                let focus = newer.focus;
+                this.loaded_revision = Some(newer.stack_id.clone());
+                this.show(newer, cx);
+                if let Some((_, Some((lo, hi)), ws, _)) = range {
+                    if (lo, hi) != (focus, focus) || ws { this.choose_range(lo, hi, Some(ws), cx); }
+                }
+            });
+        }).detach();
     }
 
     /// What the newer version waiting for "load latest" changes, PR by PR.
@@ -412,6 +442,7 @@ impl Session {
                 let _ = this.update(cx, |this, cx| {
                     if this.stack.as_ref().is_some_and(|s| s.stack_id == id) {
                         this.threads = threads;
+                        if refresh && this.walkthrough.current().is_some() { this.refresh_mail(id, cx); }
                         cx.notify();
                     }
                 });

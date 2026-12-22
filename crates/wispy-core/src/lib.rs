@@ -8,6 +8,7 @@ pub mod cache;
 pub mod context_entry;
 pub mod context_repos;
 pub mod diff;
+pub mod discussion;
 pub mod drafts;
 pub mod error;
 pub mod git;

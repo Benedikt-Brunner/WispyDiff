@@ -119,6 +119,13 @@ pub fn run() {
             }
         })
         .detach();
+        // macOS ends the process without dropping anything.
+        let quitting = backend.clone();
+        cx.on_app_quit(move |_| {
+            quitting.prefs().flush();
+            async {}
+        })
+        .detach();
         open_window(backend, initial, perf, cx);
     });
 }

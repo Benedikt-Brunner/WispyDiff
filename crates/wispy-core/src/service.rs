@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use serde::Serialize;
 
 use crate::anchors::{remap_line, Coverage};
-use crate::assistant::Thread;
+use crate::assistant::{AskedLines, AssistantEvent, Thread, WalkthroughRole};
 use crate::cache::Cache;
 use crate::context_repos::{ContextRepos, ContextStatus, REFRESH_AFTER};
 use crate::drafts::{now, Draft, DraftAction, DraftKind, DraftStatus};
@@ -28,6 +28,8 @@ use crate::repo_store::RepoStore;
 use crate::split::{align, split_rows, SplitRow};
 use crate::stack::{discover_stack, discover_tree, Stack, StackSnapshot, StackTree};
 
+mod walkthrough;
+
 /// Opens stacks: structure from GitHub, code from the local blobless clone, and precomputed
 /// range views from the cache whenever the SHAs are unchanged.
 pub struct PrService {
@@ -36,6 +38,7 @@ pub struct PrService {
     cache: Arc<Cache>,
     /// Includes first turns not yet saved to the cache.
     active_agents: Mutex<HashMap<String, Thread>>,
+    walkthrough_versions: std::sync::RwLock<HashMap<(String, Vec<u64>), String>>,
     highlighter: Highlighter,
     highlights: HighlightCache,
     coverage: Mutex<HashMap<String, Arc<Coverage>>>,
@@ -174,7 +177,7 @@ impl PrService {
         let cache = Arc::new(cache);
         let highlights = HighlightCache::new(3_000_000, Some(cache.clone()));
         let contexts = ContextRepos::new(store.sibling_dir("context"), store.github_token().map(str::to_string), crate::context_repos::GITHUB_BASE);
-        PrService { github, store, cache, active_agents: Mutex::default(), highlighter, highlights, coverage: Mutex::new(HashMap::new()), viewer: Mutex::new(None), stopped: AtomicBool::new(false), contexts, repo_requests: Mutex::default() }
+        PrService { github, store, cache, active_agents: Mutex::default(), walkthrough_versions: Default::default(), highlighter, highlights, coverage: Mutex::new(HashMap::new()), viewer: Mutex::new(None), stopped: AtomicBool::new(false), contexts, repo_requests: Mutex::default() }
     }
 
     /// Clones the GitHub repositories the assistant reads besides the reviewed one from `base`
@@ -512,6 +515,9 @@ impl PrService {
         for index in 0..snapshot.len() {
             let pr = snapshot.pr_ref(index);
             let threads = self.github.review_threads(&pr).await?;
+            if let Some(previous) = self.cache.threads(snapshot.repo_slug(), pr.number)? {
+                self.notify_comments(snapshot, index, &previous, &threads)?;
+            }
             self.cache.put_threads(snapshot.repo_slug(), pr.number, &threads)?;
         }
         Ok(())
@@ -529,6 +535,11 @@ impl PrService {
         // Kept for offline use (the assistant's prompt names the reviewer).
         self.cache.put_app_value(VIEWER_KEY, &serde_json::Value::String(login.clone()))?;
         Ok(login)
+    }
+
+    /// An issue or PR with its comments, straight from GitHub. Blocking, for the assistant's tools.
+    pub(crate) fn discussion(&self, id: &crate::pr_ref::PrRef) -> Result<crate::discussion::Discussion> {
+        self.github.blocking(async |github| github.discussion(id).await)
     }
 
     /// The signed-in user's login as last asked of GitHub (this run or an earlier one), without
@@ -1011,13 +1022,66 @@ impl PrService {
         threads.retain(|t| !active.contains_key(&t.id));
         threads.extend(active.values().filter(|t| t.repo == snapshot.repo_slug()).cloned());
         Ok(threads.into_iter()
-            .filter(|t| !t.prs.is_empty() && t.prs.iter().all(|n| snapshot.stack.prs.iter().any(|p| p.number == *n)))
+            .filter(|t| !t.archived && !t.prs.is_empty() && t.prs.iter().all(|n| snapshot.stack.prs.iter().any(|p| p.number == *n)))
             .map(|t| { let busy = active.contains_key(&t.id); (t, busy) })
             .collect())
     }
 
     pub(crate) fn send_agent_message(&self, message: &crate::assistant::AgentMessage) -> Result<()> {
         self.cache.enqueue(message)
+    }
+
+    pub(crate) fn inspect_delta(&self, snapshot: &StackSnapshot, from: &str, to: &str, path: Option<&str>) -> Result<String> {
+        let paths = path.into_iter().collect::<Vec<_>>();
+        crate::assistant::diff_text(&self.git(snapshot)?, from, to, &paths, TOOL_DIFF_LIMIT)
+    }
+
+    /// Publish to the live directory immediately, then persist with the planner's answer.
+    pub(crate) fn publish_plan(&self, id: &str, plan: crate::assistant::WalkthroughPlan, reason: Option<String>, source: Option<&str>) -> Result<()> {
+        let mut active = self.active_agents.lock().unwrap_or_else(|p| p.into_inner());
+        let planner = active.get_mut(id).ok_or_else(|| Error::Assistant("turn over".into()))?;
+        if let Some(reason) = reason {
+            if planner.plan.is_none() || reason.trim().is_empty() {
+                return Err(Error::Assistant("a revision needs an existing plan and a reason".into()));
+            }
+            planner.plan_change = Some(crate::assistant::PlanChange { id: crate::drafts::new_id(), reason, plan });
+            return Ok(());
+        }
+        if planner.plan.is_some() && planner.plan.as_ref() != Some(&plan) {
+            let direct = planner.messages.len() > 1 && planner.messages.last().is_some_and(|m| m.role == "user")
+                && source == Some(format!("{id}:{}", planner.messages.len()).as_str());
+            if !direct && !self.cache.pending_messages(id)?.1.iter().any(|m| m.intent == "user_request" && source.is_some() && m.original_message_id.as_deref() == source) {
+                return Err(Error::Assistant("provide the original_message_id of an explicit request or use propose_plan_change".into()));
+            }
+        }
+        Self::replace_plan(planner, plan);
+        Ok(())
+    }
+
+    fn replace_plan(planner: &mut Thread, plan: crate::assistant::WalkthroughPlan) {
+        if planner.plan.as_ref() != Some(&plan) {
+            planner.block_ids = plan.blocks.iter().map(|block| {
+                // Reordering an unchanged assignment keeps its discussion and queued mail.
+                if let Some(i) = planner.plan.as_ref().and_then(|old| old.blocks.iter().position(|b| b == block)) {
+                    return planner.block_id(i);
+                }
+                crate::drafts::new_id()
+            }).collect();
+            planner.plan = Some(plan);
+            planner.plan_change = None;
+            planner.reload_scope = None;
+        }
+    }
+
+    pub fn decide_plan_change(&self, id: &str, change_id: &str, apply: bool) -> Result<Thread> {
+        let active = self.active_agents.lock().unwrap_or_else(|p| p.into_inner());
+        if active.contains_key(id) { return Err(Error::Assistant("planner busy".into())); }
+        let mut planner = self.cache.assistant_thread(id)?.ok_or_else(|| Error::Assistant("planner not found".into()))?;
+        let change = planner.plan_change.take().filter(|c| c.id == change_id).ok_or_else(|| Error::Assistant("proposal no longer current".into()))?;
+        if apply { Self::replace_plan(&mut planner, change.plan); }
+        self.cache.put_assistant_thread(&planner)?;
+        self.cache.load_mail(&mut planner)?;
+        Ok(planner)
     }
 
     pub fn delete_assistant_thread(&self, id: &str) -> Result<()> {
@@ -1043,24 +1107,62 @@ impl PrService {
     pub fn ask(
         &self,
         snapshot: &StackSnapshot,
+        range: (usize, usize),
+        thread: Option<&str>,
+        new: Option<NewThread>,
+        lines: &[AskedLines],
+        question: &str,
+        on_event: impl FnMut(&AssistantEvent) + Send,
+    ) -> Result<Thread> {
+        self.ask_inner(snapshot, range, thread, new, lines, Some(question), None, on_event)
+    }
+
+    pub fn ask_walkthrough(
+        &self,
+        snapshot: &StackSnapshot,
+        range: (usize, usize),
+        thread: Option<&str>,
+        new: Option<NewThread>,
+        lines: &[AskedLines],
+        question: &str,
+        role: WalkthroughRole,
+        on_event: impl FnMut(&AssistantEvent) + Send,
+    ) -> Result<Thread> {
+        self.ask_inner(snapshot, range, thread, new, lines, Some(question), Some(role), on_event)
+    }
+
+    pub fn follow_up_mail(&self, snapshot: &StackSnapshot, range: (usize, usize), id: &str, on_event: impl FnMut(&AssistantEvent) + Send) -> Result<Thread> {
+        self.ask_inner(snapshot, range, Some(id), None, &[], None, None, on_event)
+    }
+
+    fn ask_inner(
+        &self,
+        snapshot: &StackSnapshot,
         (lo, hi): (usize, usize),
         thread: Option<&str>,
         new: Option<NewThread>,
-        lines: &[crate::assistant::AskedLines],
-        question: &str,
-        on_event: impl FnMut(&crate::assistant::AssistantEvent) + Send,
-    ) -> Result<crate::assistant::Thread> {
-        use crate::assistant::{byline, context_changes, first_prompt, question_prompt, run, seen_contexts, worktree, AssistantEvent, Ask, ChangedFile, Context, Message, Thread};
+        lines: &[AskedLines],
+        question: Option<&str>,
+        role: Option<WalkthroughRole>,
+        on_event: impl FnMut(&AssistantEvent) + Send,
+    ) -> Result<Thread> {
+        use crate::assistant::{byline, context_changes, first_prompt, question_prompt, run, seen_contexts, worktree, Ask, ChangedFile, Context, Message};
         let (lo, hi) = (lo.min(hi), hi.min(snapshot.len() - 1));
         let existing = match thread {
             Some(id) => Some(self.cache.assistant_thread(id)?.ok_or_else(|| crate::Error::Assistant("thread not found".into()))?),
             None => None,
         };
         if existing.as_ref().is_some_and(|t| t.repo != snapshot.repo_slug() || !t.prs.iter().any(|n| snapshot.stack.prs.iter().any(|p| p.number == *n))) {
-            return Err(Error::Assistant("thread not in this stack".into()));
+            return Err(crate::Error::Assistant("thread not in this stack".into()));
         }
         let git = self.git(snapshot)?;
         let head = &snapshot.heads[hi];
+        let automatic = question.is_none();
+        if automatic && !existing.as_ref().is_some_and(|t| (t.walkthrough.is_none() || t.walkthrough_head.as_ref() == Some(head))
+            && t.prs.iter().copied().eq(snapshot.stack.prs[lo..=hi].iter().map(|p| p.number))) {
+            return Err(Error::Assistant("review range or revision changed".into()));
+        }
+        let question = question.unwrap_or("Assess the queued updates for your review. Report any impact. Do not send acknowledgements.");
         self.store.hydrate(&git, head)?;
         let (owner, repo) = snapshot.repo_slug().split_once('/').unwrap_or((snapshot.repo_slug(), ""));
         let cwd = worktree(&git, &self.store.worktrees_dir(owner, repo), head)?;
@@ -1073,50 +1175,83 @@ impl PrService {
         let statuses: Vec<ContextStatus> = entries.iter().map(|e| self.contexts.status(e)).collect();
         let _leases: Vec<_> = statuses.iter().filter_map(|s| s.ready()).map(|(_, path)| self.contexts.lease(path)).collect();
 
+        let review_context = |hidden: Vec<String>| -> Result<Context> {
+            let view = self.range(snapshot, lo, hi)?;
+            let files = view
+                .summary
+                .files
+                .iter()
+                .filter(|f| !hidden.contains(&f.path))
+                .map(|f| {
+                    let prs = if lo == hi { Vec::new() } else { f.prs.iter().map(|&i| format!("#{}", snapshot.stack.prs[i as usize].number)).collect() };
+                    ChangedFile::new(f, prs)
+                })
+                .collect();
+            let reviewer = self.known_viewer();
+            let by = |p: &crate::github::PullRequest| byline(&p.author, reviewer.as_deref());
+            let others = snapshot.stack.prs.iter().enumerate().filter(|&(i, _)| i < lo || i > hi).map(|(i, p)| {
+                let place = if i < lo { "below; its changes are in the checkout" } else { "above; not in the checkout" };
+                format!("#{} {} — {} ({place})", p.number, p.title, by(p))
+            });
+            let mut authors: Vec<String> = Vec::new();
+            for pr in &snapshot.stack.prs {
+                if !authors.contains(&pr.author) {
+                    authors.push(pr.author.clone());
+                }
+            }
+            Ok(Context {
+                range_label: range_label(snapshot, lo, hi),
+                titles: snapshot.stack.prs[lo..=hi].iter().map(|p| format!("#{} {} — {}", p.number, p.title, by(p))).collect(),
+                reviewer: reviewer.clone(),
+                authors,
+                others: others.collect(),
+                files,
+                hidden,
+                contexts: Vec::new(),
+            })
+        };
         let (mut thread, context) = match existing {
-            Some(thread) => (thread, None),
+            Some(thread) => {
+                let fresh = thread.walkthrough.is_some() && thread.session.is_none() && thread.unsent_context.is_none();
+                (thread, fresh.then(|| review_context(Vec::new())).transpose()?)
+            }
             None => {
                 let new = new.ok_or_else(|| crate::Error::Assistant("no thread to continue".into()))?;
-                let view = self.range(snapshot, lo, hi)?;
-                let files = view
-                    .summary
-                    .files
-                    .iter()
-                    .filter(|f| !new.hidden.contains(&f.path))
-                    .map(|f| {
-                        let prs = if lo == hi { Vec::new() } else { f.prs.iter().map(|&i| format!("#{}", snapshot.stack.prs[i as usize].number)).collect() };
-                        ChangedFile::new(f, prs)
-                    })
-                    .collect();
-                let reviewer = self.known_viewer();
-                let by = |p: &crate::github::PullRequest| byline(&p.author, reviewer.as_deref());
-                let others = snapshot.stack.prs.iter().enumerate().filter(|&(i, _)| i < lo || i > hi).map(|(i, p)| {
-                    let place = if i < lo { "below; its changes are in the checkout" } else { "above; not in the checkout" };
-                    format!("#{} {} — {} ({place})", p.number, p.title, by(p))
-                });
-                let mut authors: Vec<String> = Vec::new();
-                for pr in &snapshot.stack.prs {
-                    if !authors.contains(&pr.author) {
-                        authors.push(pr.author.clone());
+                let context = review_context(if role.is_some() { Vec::new() } else { new.hidden })?;
+                let prs: Vec<_> = snapshot.stack.prs[lo..=hi].iter().map(|p| p.number).collect();
+                // A published block can already have mail before the reviewer opens it.
+                let mut id = crate::drafts::new_id();
+                if let Some(WalkthroughRole::Block { plan, index }) = &role {
+                    let threads = self.cache.assistant_threads(snapshot.repo_slug())?;
+                    if let Some(planner) = threads.iter().rev().find(|t| !t.archived && t.prs == prs && t.walkthrough_head.as_ref() == Some(head) && t.plan.as_ref() == Some(plan)) {
+                        id = planner.block_id(*index);
+                        if threads.iter().any(|t| t.id == id) {
+                            return Err(crate::Error::Assistant("block already started; resume its thread".into()));
+                        }
                     }
                 }
-                let context = Context {
-                    range_label: range_label(snapshot, lo, hi),
-                    titles: snapshot.stack.prs[lo..=hi].iter().map(|p| format!("#{} {} — {}", p.number, p.title, by(p))).collect(),
-                    reviewer: reviewer.clone(),
-                    authors,
-                    others: others.collect(),
-                    files,
-                    hidden: new.hidden,
-                    contexts: Vec::new(),
-                };
                 let thread = Thread {
-                    id: crate::drafts::new_id(),
+                    id,
                     repo: snapshot.repo_slug().to_string(),
-                    prs: snapshot.stack.prs[lo..=hi].iter().map(|p| p.number).collect(),
+                    prs,
                     provider: new.provider,
                     model: new.model,
                     effort: new.effort,
+                    walkthrough_head: role.as_ref().map(|_| head.clone()),
+                    previous_head: None,
+                    assessment: None,
+                    revised: false,
+                    archived: false,
+                    findings: Vec::new(),
+                    changed_blocks: Vec::new(),
+                    reload_scope: None,
+                    locations: Vec::new(),
+                    reading_notes: None,
+                    walkthrough: role,
+                    plan: None,
+                    plan_change: None,
+                    summaries: Default::default(),
+                    block_ids: Vec::new(),
                     session: None,
                     selection: None,
                     anchors: Vec::new(),
@@ -1131,20 +1266,66 @@ impl PrService {
                 (thread, Some(context))
             }
         };
+        let (through, pending) = self.cache.pending_messages(&thread.id)?;
+        let reload_planner = pending.iter().find_map(|m| m.sender.strip_prefix("loaded:"));
+        if let (Some(id), Some(WalkthroughRole::Block { .. })) = (reload_planner, &thread.walkthrough) {
+            // A foreground turn may have finished while the planner redistributed new files.
+            let planner = self.cache.assistant_thread(id)?.filter(|p| !p.archived && p.walkthrough_head.as_ref() == Some(head))
+                .ok_or_else(|| Error::Assistant("walkthrough revision changed".into()))?;
+            let index = planner.block_ids.iter().position(|id| id == &thread.id).ok_or_else(|| Error::Assistant("block no longer in plan".into()))?;
+            let plan = planner.plan.ok_or_else(|| Error::Assistant("no plan".into()))?;
+            thread.previous_head = planner.previous_head;
+            thread.walkthrough = Some(WalkthroughRole::Block { plan, index });
+            thread.revised = true;
+        }
         // Follow-ups resume the CLI session, which already has the context.
         let context = context.or_else(|| thread.unsent_context.take()).map(|c| Context { contexts: statuses.clone(), ..c });
         let selections: Vec<crate::assistant::Selection> = lines.iter().map(|(s, _)| s.clone()).collect();
         let mut prompt = match (&thread.session, &context) {
             (None, Some(context)) => {
+                let prompt = first_prompt(context, &selections, question);
                 let guidance = crate::assistant::review_guidance(&self.store.sibling_dir("review.toml"), &git, &snapshot.bases[lo])?;
-                format!("{guidance}{}", first_prompt(context, &selections, question))
+                match &thread.walkthrough {
+                    Some(role) if !thread.messages.is_empty() => format!("{}\n\nResume this discussion in a fresh session. Read `read_conversation`, `list_findings` and `list_drafts` first. Keep the existing plan and avoid repeating completed actions.\n{guidance}{prompt}", role.instructions()?),
+                    Some(role) => format!("{}\n\n{guidance}{prompt}", role.instructions()?),
+                    None => format!("{guidance}{prompt}"),
+                }
             }
             _ => {
                 let changes = context_changes(&thread.contexts, &statuses).unwrap_or_default();
                 format!("{changes}{}", question_prompt(&selections, question))
             }
         };
-        let (through, pending) = self.cache.pending_messages(&thread.id)?;
+        if thread.walkthrough.is_some() {
+            let _version = self.current_walkthrough(&thread)?;
+            self.cache.load_mail(&mut thread)?;
+            if thread.walkthrough_head.as_ref() != Some(head) { return Err(Error::Assistant("walkthrough revision changed".into())); }
+            if thread.revised {
+                let assignment = serde_json::to_string(&(&thread.walkthrough, &thread.plan)).map_err(Error::codec)?;
+                prompt = format!("Current checkout: {head}. Current assignment (JSON): {assignment}. Recheck earlier conclusions against this checkout.\nQuestion: {prompt}");
+            }
+            if let Some(paths) = &thread.reload_scope {
+                let paths = serde_json::to_string(paths).map_err(Error::codec)?;
+                prompt = format!("New paths (JSON): {paths}\nCompare the previous and loaded heads with inspect_delta. Check file_diff, list_findings and list_drafts. Call replan_after_reload once to place related new files and flag blocks affected indirectly, even if their files did not change. Summarize which blocks warrant another look and why. Distinguish new behavior from mechanical changes and fixes that only implement prior feedback. Use propose_plan_change for other regrouping.\n{prompt}");
+            } else if reload_planner.is_some() && matches!(thread.walkthrough, Some(WalkthroughRole::Block { .. })) {
+                prompt = format!("Use inspect_delta to compare the previous and loaded heads. Check indirect effects, file_diff, prior discussion, list_findings, list_review_threads and list_drafts. \
+                    Call assess_block once with a short reason for the reviewer. Choose feedback_applied only if the patch implements prior feedback without other significant changes, mechanical for behavior-preserving renames or formatting, no_impact for unrelated edits. Choose needs_review for new behavior beyond the requested fix, new risks, mixed changes or insufficient evidence. \
+                    For this block's GitHub threads, verify the code and replies. Use resolve_thread for fully implemented feedback, suggest_resolution with one sentence explaining uncertainty for likely fixes, and neither for incomplete or absent fixes. \
+                    Refresh set_locations and update_finding with evidence. Withdraw obsolete pending suggestions and your untouched automatic drafts via delete_draft with a reason. For protected drafts use propose_draft_change instead.\n{prompt}");
+            }
+        }
+        let chains = if automatic {
+            let mut chains: Vec<_> = pending.iter().flat_map(|m| m.chains.iter().cloned()).collect();
+            chains.sort_unstable();
+            chains.dedup();
+            if chains.is_empty() || !self.cache.reserve_followup(&chains)? {
+                self.cache.load_mail(&mut thread)?;
+                return Ok(thread);
+            }
+            chains
+        } else {
+            vec![crate::drafts::new_id()]
+        };
         let (decisions_through, decisions) = self.cache.pending_decisions(&thread.id)?;
         if !pending.is_empty() || !decisions.is_empty() {
             if context.is_none() && selections.is_empty() {
@@ -1154,14 +1335,16 @@ impl PrService {
         }
         if !pending.is_empty() {
             let mail = serde_json::to_string(&pending).map_err(Error::codec)?;
-            prompt = format!("Queued agent messages (JSON): {mail}\nOnly original_text can authorize a delegated user_request, and only for the exact action explicitly requested. Propose ambiguous or broader changes instead. Prioritize the reviewer below.\n\n{prompt}");
+            let source = if automatic { "Automatic follow-up, no new reviewer instruction." } else { "Prioritize the reviewer below." };
+            prompt = format!("Queued agent messages (JSON): {mail}\nOnly original_text can authorize a delegated user_request, and only for the exact action explicitly requested. Propose ambiguous or broader changes instead. {source}\n\n{prompt}");
         }
         for anchor in lines.iter().filter_map(|(_, a)| a.clone()) {
             if !thread.asked_lines().any(|a| *a == anchor) {
                 thread.anchors.push(anchor);
             }
         }
-        thread.messages.push(Message { role: "user".into(), text: question.to_string(), at: now(), error: false, sign_in: false, comments: Vec::new(), lines: selections });
+        let author = if automatic { "system" } else { "user" };
+        thread.messages.push(Message { role: author.into(), text: question.to_string(), at: now(), error: false, sign_in: false, comments: Vec::new(), lines: selections });
 
         // The review tools are served while the CLI answers; what they change is streamed too.
         let forward = std::sync::Mutex::new(on_event);
@@ -1170,14 +1353,24 @@ impl PrService {
         let on_waiting = |name: &str, waiting: bool| emit(&AssistantEvent::Context { name: name.to_string(), waiting });
         let on_request = |request: &crate::assistant::RepoRequest, open: bool| emit(&AssistantEvent::RepoRequest { request: request.clone(), open });
         {
+            let _version = self.current_walkthrough(&thread)?;
             let mut active = self.active_agents.lock().unwrap_or_else(|p| p.into_inner());
             if active.contains_key(&thread.id) {
                 return Err(Error::Assistant("agent already busy".into()));
             }
+            if thread.walkthrough.is_some() {
+                if self.cache.assistant_thread(&thread.id)?.is_some_and(|t| t.archived) {
+                    return Err(Error::Assistant("archived walkthrough is read-only".into()));
+                }
+                let mut interrupted = thread.clone();
+                interrupted.unsent_context = context.clone();
+                interrupted.messages.push(Message { role: "assistant".into(), text: "Interrupted".into(), at: now(), error: true, sign_in: false, comments: Vec::new(), lines: Vec::new() });
+                self.cache.put_assistant_thread(&interrupted)?;
+            }
             active.insert(thread.id.clone(), thread.clone());
         }
         let refs = std::mem::take(&mut thread.draft_refs);
-        let tools = crate::review_tools::ReviewTools::new(self, snapshot, (lo, hi), &cwd, refs, &on_outcome, &thread)
+        let tools = crate::review_tools::ReviewTools::new(self, snapshot, (lo, hi), &cwd, refs, &on_outcome, &thread, chains, reload_planner.is_some())
             .with_contexts(crate::review_tools::Contexts {
                 repos: self.contexts.clone(),
                 entries: std::sync::Mutex::new(entries.clone()),
@@ -1217,8 +1410,13 @@ impl PrService {
             }
         }
         // Changes stand even when the turn fails afterwards.
+        let assessment = tools.assessment.get().cloned();
         let (refs, comments) = tools.finish();
-        self.active_agents.lock().unwrap_or_else(|p| p.into_inner()).remove(&thread.id);
+        // Serialize the handoff from the live directory to SQLite with regeneration.
+        // Even a stale turn must unregister before returning its error.
+        let version = self.current_walkthrough(&thread);
+        thread = self.active_agents.lock().unwrap_or_else(|p| p.into_inner()).remove(&thread.id).expect("registered turn");
+        let _version = version?;
         thread.draft_refs = refs;
         // A session is only kept once a turn succeeded; until then asking again starts afresh.
         if thread.session.is_none() {
@@ -1228,6 +1426,7 @@ impl PrService {
             }
         }
         if result.is_ok() {
+            thread.revised = false;
             thread.contexts = seen;
         }
         let (text, error) = match result {
@@ -1235,9 +1434,23 @@ impl PrService {
             Err(err) => (err.to_string(), true),
         };
         let sign_in = error && crate::assistant::needs_sign_in(thread.provider, &text);
-        thread.messages.push(Message { role: "assistant".into(), text, at: now(), error, sign_in, comments, lines: Vec::new() });
         let (mail, decisions) = if error { (0, 0) } else { (through, decisions_through) };
-        self.cache.save_turn(&thread, mail, decisions)?;
+        let mut notices = Vec::new();
+        if reload_planner.is_some() && matches!(thread.walkthrough, Some(WalkthroughRole::Block { .. })) && !error {
+            thread.assessment = Some(assessment.unwrap_or_else(|| crate::assistant::BlockAssessment {
+                impact: crate::assistant::Impact::NeedsReview, reason: "The agent did not assess the changes.".into(),
+            }));
+        }
+        if reload_planner == Some(thread.id.as_str()) && !error {
+            thread.reload_scope = None;
+            for id in &thread.changed_blocks {
+                if thread.block_ids.contains(id) {
+                    notices.push(walkthrough::reload_notice(&thread.id, id, format!("Recheck this block after reload. Planner: {text}")));
+                }
+            }
+        }
+        thread.messages.push(Message { role: "assistant".into(), text, at: now(), error, sign_in, comments, lines: Vec::new() });
+        self.cache.save_turn(&thread, mail, decisions, &notices)?;
         self.cache.load_mail(&mut thread)?;
         Ok(thread)
     }

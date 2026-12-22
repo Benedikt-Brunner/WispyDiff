@@ -155,6 +155,43 @@ fn grammar(lang: Language) -> tree_sitter::Language {
     }
 }
 
+pub(crate) const FUNCTIONS: &[&str] = &[
+    "function_declaration",
+    "function_expression",
+    "function",
+    "generator_function_declaration",
+    "generator_function",
+    "arrow_function",
+    "method_definition",
+    "function_definition",
+    "method_declaration",
+    "anonymous_function",
+    "anonymous_function_creation_expression",
+];
+
+/// Outermost functions own their nested callbacks. Only unambiguous names can link both diff sides.
+pub(crate) fn function_ranges(lang: Language, source: &[u8]) -> Vec<(u32, u32, Option<&str>)> {
+    let mut parser = Parser::new();
+    if parser.set_language(&grammar(lang)).is_err() { return Vec::new(); }
+    let Some(tree) = parser.parse(source, None) else { return Vec::new() };
+    let mut ranges = Vec::new();
+    let mut counts = HashMap::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if FUNCTIONS.contains(&node.kind()) && !node.has_error() {
+            let name = node.child_by_field_name("name").and_then(|n| n.utf8_text(source).ok());
+            if let Some(name) = name { *counts.entry(name).or_insert(0) += 1; }
+            ranges.push((node.start_position().row as u32 + 1, node.end_position().row as u32 + 1, name));
+        } else {
+            stack.extend(node.named_children(&mut node.walk()));
+        }
+    }
+    for (_, _, name) in &mut ranges {
+        *name = name.filter(|n| counts[n] == 1);
+    }
+    ranges
+}
+
 /// Identifiers from a tree-sitter parse. A name is a definition when it is the `name` field
 /// of a declaration-like parent (not of a call, member access, import or re-export).
 fn parsed(file: u32, lang: Language, source: &str, line_offset: u32) -> Vec<(String, Occurrence)> {

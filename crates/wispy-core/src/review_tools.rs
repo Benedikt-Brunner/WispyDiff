@@ -1,16 +1,17 @@
 //! The tools the assistant works on the review's drafts with, served to its CLI over MCP during
 //! a turn: show a changed file's diff (in the range or any PR of the stack), list what a PR
-//! changed, add a draft comment on head lines, list the drafts by ref, edit or delete one; wait
-//! for another repository's checkout, or ask the reviewer to let it read one.
+//! changed, read a PR's or an issue's description and comments, add a draft comment on head lines,
+//! list the drafts by ref, edit or delete one; wait for another repository's checkout, or ask the reviewer to let it read one.
 
 mod agents;
+mod discussions;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
-use crate::assistant::{draft_label, draft_listing, draft_ref, ChangedFile, CommentAction, CommentOutcome, DraftRef};
+use crate::assistant::{draft_label, draft_listing, draft_ref, ChangedFile, CommentAction, CommentOutcome, DraftRef, WalkthroughLocation, WalkthroughPlan, WalkthroughRole};
 use crate::drafts::{DraftKind, DraftStatus};
 use crate::github::{ReviewThread, Side};
 use crate::mcp::Tool;
@@ -23,11 +24,15 @@ use crate::stack::StackSnapshot;
 pub(crate) struct ReviewTools<'a> {
     service: &'a PrService,
     caller: &'a crate::assistant::Thread,
+    chains: Vec<String>,
     snapshot: &'a StackSnapshot,
     range: (usize, usize),
     /// The checkout's path with a trailing slash (Codex sometimes names files by absolute path).
     checkout: String,
     view: OnceLock<Arc<DiffView>>,
+    assessing: bool,
+    inspected: OnceLock<()>,
+    pub(crate) assessment: OnceLock<crate::assistant::BlockAssessment>,
     /// Single-PR views of the stack's PRs, as the agent asks about them.
     pr_views: Mutex<HashMap<usize, Arc<DiffView>>>,
     /// Only the exact conversations listed this turn may be resolved.
@@ -62,6 +67,9 @@ const CONTEXT_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 /// download: both within the CLIs' tool timeout, [`crate::assistant::TOOL_TIMEOUT_SECS`]).
 const REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(240);
 
+/// A review summary's longest text, in characters.
+const SUMMARY_LIMIT: usize = 2000;
+
 impl<'a> ReviewTools<'a> {
     pub(crate) fn new(
         service: &'a PrService,
@@ -71,15 +79,21 @@ impl<'a> ReviewTools<'a> {
         refs: Vec<DraftRef>,
         on_outcome: &'a (dyn Fn(&CommentOutcome) + Sync),
         caller: &'a crate::assistant::Thread,
+        chains: Vec<String>,
+        reload: bool,
     ) -> Self {
         let checkout = format!("{}/", checkout.to_string_lossy());
         ReviewTools {
             service,
             caller,
+            chains,
             snapshot,
             range,
             checkout,
             view: OnceLock::new(),
+            assessing: reload && matches!(caller.walkthrough, Some(WalkthroughRole::Block { .. })),
+            inspected: OnceLock::new(),
+            assessment: OnceLock::new(),
             pr_views: Mutex::default(),
             listed_threads: Mutex::default(),
             state: Mutex::new((refs, Vec::new())),
@@ -531,6 +545,112 @@ impl<'a> ReviewTools<'a> {
         path.strip_prefix(&self.checkout).unwrap_or(&path).trim_start_matches("./").to_string()
     }
 
+    fn validate_locations(locations: &[WalkthroughLocation], changed: &HashMap<&str, &crate::model::FileSummary>) -> Result<(), String> {
+        if locations.is_empty() { return Err("provide at least one location".into()); }
+        let mut seen = HashSet::new();
+        for location in locations {
+            let path = location.path();
+            let Some(file) = changed.get(path) else { return Err(format!("`{path}` isn't changed in this range")) };
+            if !seen.insert(location) { return Err(format!("duplicate location for `{path}`")); }
+            if let WalkthroughLocation::Lines { side, start_line, end_line, .. } = location {
+                let limit = if *side == Side::Left { file.old_lines } else { file.new_lines };
+                if *start_line == 0 || start_line > end_line || *end_line > limit {
+                    return Err(format!("invalid range {start_line}–{end_line}: `{path}` has {limit} lines on the {side:?} side"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn set_locations(&self, args: &Value) -> Result<String, String> {
+        let Some(WalkthroughRole::Block { plan, index }) = &self.caller.walkthrough else {
+            return Err("only a walkthrough block can call set_locations".into());
+        };
+        let notes: Vec<crate::assistant::ReadingNote> = serde_json::from_value(args["notes"].clone())
+            .map_err(|_| "provide notes with title, context and locations")?;
+        if notes.len() > 5 { return Err("combine related notes or keep only the five most useful ones".into()); }
+        let view = self.view()?;
+        let changed = view.summary.files.iter().map(|f| (f.path.as_str(), f)).collect();
+        let mut seen = HashSet::new();
+        for note in &notes {
+            if note.title.trim().is_empty() || note.title.chars().count() > 80 || note.context.trim().is_empty() || note.context.chars().count() > 500 {
+                return Err("give each note a short title (1–80 characters) and context (1–500 characters)".into());
+            }
+            if note.locations.len() > 6 { return Err("choose up to six representative locations per note".into()); }
+            Self::validate_locations(&note.locations, &changed)?;
+            for stop in &note.locations {
+                if !seen.insert(stop) { return Err("combine notes about the same location".into()); }
+                if !plan.blocks[*index].files.iter().any(|anchor| anchor.covers(stop)) {
+                    return Err(format!("outside your assignment: `{}`. Stay within an assigned path or range on the assigned side.", stop.path()));
+                }
+            }
+        }
+        self.service.publish_notes(&self.caller.id, notes).map_err(|e| e.to_string())?;
+        Ok("Context notes saved.".into())
+    }
+
+    fn set_plan(&self, args: &Value, propose: bool) -> Result<String, String> {
+        if !matches!(self.caller.walkthrough, Some(WalkthroughRole::Planner)) {
+            return Err("only the walkthrough planner can call set_plan".into());
+        }
+        let plan: WalkthroughPlan = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        if plan.goal.trim().is_empty() || plan.blocks.is_empty() {
+            return Err("provide a goal and at least one block".into());
+        }
+        let mut titles = HashSet::new();
+        for block in &plan.blocks {
+            if block.title.trim().is_empty() || block.description.trim().is_empty() || block.files.is_empty() {
+                return Err("each block needs a title, description and at least one file".into());
+            }
+            if !titles.insert(block.title.trim()) {
+                return Err(format!("duplicate block title: {}", block.title));
+            }
+        }
+        let view = self.view()?;
+        let changed: std::collections::HashMap<_, _> = view.summary.files.iter().map(|f| (f.path.as_str(), f)).collect();
+        let mut missing: BTreeSet<_> = changed.keys().copied().collect();
+        for block in &plan.blocks {
+            Self::validate_locations(&block.files, &changed)?;
+            for location in &block.files {
+                missing.remove(location.path());
+            }
+        }
+        for path in &plan.excluded {
+            if path.trim().is_empty() || !missing.remove(path.as_str()) {
+                return Err(format!("expected a unique changed path, got `{path}`"));
+            }
+        }
+        if !missing.is_empty() {
+            return Err(format!("assign or exclude: {}", missing.into_iter().collect::<Vec<_>>().join(", ")));
+        }
+        if plan.exclusion_reasons.len() != plan.excluded.len() || plan.excluded.iter().any(|path| plan.exclusion_reasons.get(path).is_none_or(|reason| reason.trim().is_empty())) {
+            return Err("provide one exclusion_reasons entry per excluded path".into());
+        }
+        self.service.check_block_boundaries(self.snapshot, &plan, &changed).map_err(|e| e.to_string())?;
+        let reason = propose.then(|| string(args, "reason")).transpose()?;
+        self.service.publish_plan(&self.caller.id, plan, reason, args["original_message_id"].as_str()).map_err(|e| e.to_string())?;
+        Ok(if propose { "Waiting for reviewer approval." } else { "Walkthrough plan saved." }.into())
+    }
+
+    fn set_summaries(&self, args: &Value) -> Result<String, String> {
+        if !matches!(self.caller.walkthrough, Some(WalkthroughRole::Planner)) {
+            return Err("only the walkthrough planner can call set_summaries".into());
+        }
+        #[derive(serde::Deserialize)]
+        struct Entry { pr: u64, text: String }
+        let entries: Vec<Entry> = serde_json::from_value(args["summaries"].clone()).map_err(|_| "provide summaries with pr and text")?;
+        if entries.is_empty() { return Err("provide at least one summary".into()); }
+        let mut summaries = std::collections::BTreeMap::new();
+        for Entry { pr, text } in entries {
+            if !self.caller.prs.contains(&pr) { return Err(format!("#{pr} isn't in this walkthrough")); }
+            let text = text.trim();
+            if text.is_empty() || text.chars().count() > SUMMARY_LIMIT { return Err(format!("write 1–{SUMMARY_LIMIT} characters for #{pr}")); }
+            if summaries.insert(pr, text.to_string()).is_some() { return Err(format!("provide one summary for #{pr}")); }
+        }
+        self.service.publish_summaries(&self.caller.id, summaries).map_err(|e| e.to_string())?;
+        Ok("Summaries saved for the reviewer to edit and submit.".into())
+    }
+
     fn view(&self) -> Result<Arc<DiffView>, String> {
         if let Some(view) = self.view.get() {
             return Ok(view.clone());
@@ -655,6 +775,7 @@ impl crate::mcp::Tools for ReviewTools<'_> {
                 }),
             },
         ];
+        tools.extend(Self::discussion_tools());
         if let Some(contexts) = &self.contexts {
             if !lock(&contexts.entries).is_empty() {
                 tools.push(Tool {
@@ -669,6 +790,115 @@ impl crate::mcp::Tools for ReviewTools<'_> {
                     }),
                 });
             }
+        }
+        tools.extend(agents::tools());
+        if self.caller.walkthrough.is_some() {
+            tools.extend(agents::finding_tools());
+        }
+        if self.caller.previous_head.is_some() {
+            tools.push(Tool {
+                name: "inspect_delta",
+                description: "Show the patch from the previous head to the loaded head. Optionally limit to a literal path.",
+                input_schema: json!({"type":"object", "properties":{"path":{"type":"string"}}, "additionalProperties":false}),
+            });
+        }
+        if self.assessing {
+            tools.push(Tool {
+                name: "assess_block",
+                description: "After inspect_delta, record once whether this block needs another human review. Explain why in one sentence. Only needs_review reopens a completed block.",
+                input_schema: json!({"type":"object", "properties":{"impact":{"enum":["feedback_applied","mechanical","no_impact","needs_review"]}, "reason":{"type":"string", "maxLength":500}}, "required":["impact","reason"]}),
+            });
+        }
+        let locations = || json!({
+            "type": "array", "minItems": 1, "uniqueItems": true,
+            "description": "Ordered locations. Use a changed path for a whole file or inclusive 1-based ranges from the net diff (LEFT base, RIGHT head). A path can have several ranges.",
+            "items": { "oneOf": [{ "type": "string" }, {
+                "type": "object", "required": ["path", "side", "start_line", "end_line"],
+                "properties": {
+                    "path": { "type": "string" }, "side": { "enum": ["LEFT", "RIGHT"] },
+                    "start_line": { "type": "integer", "minimum": 1 }, "end_line": { "type": "integer", "minimum": 1 }
+                }
+            }] }
+        });
+        if matches!(self.caller.walkthrough, Some(WalkthroughRole::Block { .. })) {
+            let mut anchors = locations();
+            anchors["maxItems"] = json!(6);
+            tools.push(Tool {
+                name: "set_locations",
+                description: "Replace this block's context notes in suggested reading order. Usually 1–3, at most 5. Send [] if the diff speaks for itself. Group locations that share a reason in one note, most useful jump first. Each must be inside an assigned file or range. Readers see the note while scrolling past any of its locations.",
+                input_schema: json!({"type":"object", "required":["notes"], "properties":{"notes":{
+                    "type":"array", "maxItems":5, "items":{"type":"object", "required":["title","context","locations"], "properties":{
+                        "title":{"type":"string","minLength":1,"maxLength":80,"description":"Name the constraint or dependency."},
+                        "context":{"type":"string","minLength":1,"maxLength":500,"description":"In one or two sentences, explain who relies on this or why this design is needed. Cite a real caller, test or requirement using Markdown. Label inferences. Skip descriptions of the visible code."},
+                        "locations":anchors
+                    }}
+                }}}),
+            });
+        }
+        if matches!(self.caller.walkthrough, Some(WalkthroughRole::Planner)) {
+            if self.caller.reload_scope.is_some() {
+                tools.push(Tool {
+                    name: "replan_after_reload",
+                    description: "Map newly added paths to exact existing block titles in assignments. Omitted paths stay in New files. List indirectly affected block titles in affected. Directly changed blocks and recipients of new files are rechecked automatically. Use {} and [] if none.",
+                    input_schema: json!({"type":"object", "properties": {
+                        "assignments":{"type":"object", "additionalProperties":{"type":"string"}},
+                        "affected":{"type":"array", "items":{"type":"string"}}
+                    }, "required":["assignments","affected"]}),
+                });
+            }
+            if self.caller.plan.is_some() {
+                tools.push(Tool {
+                    name: "set_summaries",
+                    description: "Replace the review summaries, one per PR worth summarizing. Call it only when the reviewer asks for a summary. \
+                        First read list_findings, list_drafts and the block conversations. The reviewer edits each summary and submits it above that PR's comments, \
+                        so write to the PR's author, as the reviewer, in the language of the review comments. In a few sentences give the overall assessment, \
+                        what matters most before merging and which risks were checked without a problem. Claim only what the conversations support, \
+                        and never present a skipped block as reviewed. Leave out withdrawn findings and dismissed suggestions. Don't list every comment again. \
+                        Don't approve, request changes or mention blocks, agents or this walkthrough. Don't repeat the summaries in chat.",
+                    input_schema: json!({"type":"object", "required":["summaries"], "properties":{"summaries":{
+                        "type":"array", "minItems":1, "items":{"type":"object", "required":["pr","text"], "properties":{
+                            "pr":{"type":"integer", "description":"A PR number of this walkthrough."},
+                            "text":{"type":"string", "minLength":1, "maxLength":SUMMARY_LIMIT, "description":"GitHub Markdown."}
+                        }}
+                    }}}),
+                });
+            }
+            let mut schema = json!({
+                    "type": "object",
+                    "properties": {
+                        "goal": { "type": "string" },
+                        "blocks": { "type": "array", "minItems": 1, "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": { "type": "string" },
+                                "description": { "type": "string" },
+                                "files": locations()
+                            },
+                            "required": ["title", "description", "files"]
+                        } },
+                        "excluded": { "type": "array", "items": { "type": "string" } },
+                        "exclusion_reasons": { "type": "object", "description":"Map each excluded path to its reason.", "additionalProperties":{"type":"string"} }
+                    },
+                    "required": ["goal", "blocks", "excluded"]
+                });
+            if self.caller.plan.is_some() {
+                let mut proposal = schema.clone();
+                proposal["properties"]["reason"] = json!({"type":"string"});
+                proposal["required"] = json!(["goal", "blocks", "excluded", "reason"]);
+                tools.push(Tool {
+                    name: "propose_plan_change",
+                    description: "Show the reviewer a proposed full replacement plan. Explain what moves and why in reason. Wait for Apply before treating it as active.",
+                    input_schema: proposal,
+                });
+                schema["properties"]["original_message_id"] = json!({"type":"string"});
+            }
+            tools.push(Tool {
+                name: "set_plan",
+                description: "Publish the full walkthrough in reading order. Assign or exclude every changed path. Ranges in different blocks must not touch the same method. Revisions require original_message_id for the exact reviewer instruction.",
+                input_schema: schema,
+            });
+        }
+        if self.contexts.is_some() {
             tools.push(Tool {
                 name: "request_repository",
                 description: "Asks the reviewer to let you read another repository you don't have, e.g. the framework or \
@@ -687,17 +917,48 @@ impl crate::mcp::Tools for ReviewTools<'_> {
                 }),
             });
         }
-        tools.extend(agents::tools());
         tools
     }
 
     fn call(&self, name: &str, args: &Value) -> Result<String, String> {
+        let _version = match name {
+            "wait_for_context" | "request_repository" | "read_pull_request" | "read_issue" => None,
+            _ => self.service.current_walkthrough(self.caller).map_err(|e| e.to_string())?,
+        };
         match name {
+            "inspect_delta" => {
+                let from = self.caller.previous_head.as_ref().ok_or("no previous revision")?;
+                let head = &self.snapshot.heads[self.range.1];
+                let path = args.get("path").map(|_| string(args, "path")).transpose()?;
+                let patch = self.service.inspect_delta(self.snapshot, from, head, path.as_deref()).map_err(|e| e.to_string())?;
+                let _ = self.inspected.set(());
+                Ok(patch)
+            }
+            "assess_block" if self.assessing => {
+                let assessment: crate::assistant::BlockAssessment = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+                if assessment.reason.trim().is_empty() || assessment.reason.chars().count() > 500 { return Err("provide a reason of 1–500 characters".into()); }
+                if self.inspected.get().is_none() && assessment.impact != crate::assistant::Impact::NeedsReview { return Err("call inspect_delta first".into()); }
+                self.assessment.set(assessment).map_err(|_| "already assessed")?;
+                Ok("Assessment recorded.".into())
+            }
             "list_agents" | "read_conversation" | "send_message" => self.agent_tool(name, args),
+            "list_findings" | "update_finding" if self.caller.walkthrough.is_some() => self.finding_tool(name, args),
+            "replan_after_reload" if self.caller.reload_scope.is_some() => {
+                let assignments = serde_json::from_value(args["assignments"].clone()).map_err(|e| e.to_string())?;
+                let affected = serde_json::from_value(args["affected"].clone()).map_err(|e| e.to_string())?;
+                self.service.replan_after_reload(&self.caller.id, assignments, affected).map_err(|e| e.to_string())?;
+                Ok("Reload plan updated.".into())
+            }
+            "set_plan" => self.set_plan(args, false),
+            "set_summaries" => self.set_summaries(args),
+            "set_locations" => self.set_locations(args),
+            "propose_plan_change" => self.set_plan(args, true),
             "file_diff" => self.diff(args),
             "pr_files" => self.pr_files(args),
             "add_draft_comment" => self.add(CommentAction::Add, args),
             "suggest_draft_comment" => self.add(CommentAction::Suggest, args),
+            "read_pull_request" => self.read_discussion("pr", args),
+            "read_issue" => self.read_discussion("issue", args),
             "list_review_threads" => self.list_review_threads(),
             "resolve_thread" => self.resolve(CommentAction::Resolve, args),
             "suggest_resolution" => self.resolve(CommentAction::SuggestResolve, args),

@@ -89,6 +89,7 @@ gpui_kit::actions!(
         Usages_,
         Search,
         Assistant,
+        Walkthrough,
         Escape,
         ToggleViewed,
         UndoViewed,
@@ -124,6 +125,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("u", Usages_, ctx),
         KeyBinding::new("/", Search, ctx),
         KeyBinding::new("a", Assistant, ctx),
+        KeyBinding::new("shift-w", Walkthrough, ctx),
         KeyBinding::new("v", ToggleViewed, ctx),
         KeyBinding::new("shift-v", UndoViewed, ctx),
         KeyBinding::new("alt-left", Back, ctx),
@@ -165,6 +167,17 @@ struct Place {
     offset: u32,
     mode: Mode,
     delta: Pixels,
+}
+
+struct BlockScope {
+    title: String,
+    paths: HashSet<String>,
+    filter: FileFilter,
+    // The unscoped view, kept across block switches.
+    anchor: Option<Place>,
+    pin: Option<usize>,
+    temporary: Option<String>,
+    scroll_x: Pixels,
 }
 
 /// A place back / forward returns to: a spot in the diff, or a file open read-only.
@@ -388,6 +401,7 @@ pub struct DiffViewer {
     /// Tree directories whose every shown file is viewed or collapsed: they fold by themselves.
     tree_settled: HashSet<String>,
     filters: serde_json::Map<String, Value>,
+    block_scope: Option<BlockScope>,
     pub filter_open: bool,
     /// When a click outside last closed the filter menu: a click on its own button closes it, not reopens.
     filter_closed_at: Option<Instant>,
@@ -419,9 +433,9 @@ pub struct DiffViewer {
     pending_file: Option<(usize, usize)>,
     keep_file: Option<usize>,
     reveal_file: Option<usize>,
-    pending_jump: Option<(usize, u32, u32)>,
+    pending_jump: Option<(usize, Side, u32, u32)>,
     /// A jump to run once the layout it waited for is drawn.
-    pending_jump_now: Option<(usize, u32, u32)>,
+    pending_jump_now: Option<(usize, Side, u32, u32)>,
     pending_comment: Option<(usize, String)>,
     /// The card's height is only known after the list lays out the jump.
     fit_comment: Option<usize>,
@@ -456,6 +470,7 @@ pub struct DiffViewer {
     pub assistant: Option<Entity<AssistantPanel>>,
     /// The repo's assistant panel (shown or not: its threads give the gutter markers).
     assistant_panel: Option<Entity<AssistantPanel>>,
+    walkthrough_subscription: Option<Subscription>,
 
     // ---- input ----
     glide: Option<Glide>,
@@ -518,6 +533,7 @@ impl DiffViewer {
             tree_opened: HashSet::new(),
             tree_settled: HashSet::new(),
             filters: settings::record(cx, "fileFilters"),
+            block_scope: None,
             filter_open: false,
             filter_closed_at: None,
             filter_highlight: 0,
@@ -566,6 +582,7 @@ impl DiffViewer {
             viewed_history: Vec::new(),
             assistant: None,
             assistant_panel: None,
+            walkthrough_subscription: None,
             glide: None,
             last_shift: None,
             shift_down: false,
@@ -602,6 +619,7 @@ impl DiffViewer {
             viewer.assistant = Some(panel.clone());
         }
         viewer.assistant_panel = Some(panel);
+        viewer.follow_walkthrough(window, cx);
         viewer
     }
 
@@ -629,7 +647,11 @@ impl DiffViewer {
         }
         let new_view = shown.view_id != self.view_id;
         if new_view {
-            self.record_anchor(cx);
+            if self.block_scope.is_some() {
+                self.leave_block();
+            } else {
+                self.record_anchor(cx);
+            }
             self.view_id = shown.view_id.clone();
             self.view = shown.view.clone();
             self.lo = shown.range.lo;
@@ -653,6 +675,7 @@ impl DiffViewer {
             self.rebuild(cx);
             self.restore_anchor(false);
             self.sync_assistant(cx);
+            self.follow_walkthrough(window, cx);
             if let Some((pr, id)) = self.pending_comment.take() {
                 if (self.lo, self.hi) == (pr, pr) {
                     self.open_comment(&id, cx);
@@ -668,6 +691,9 @@ impl DiffViewer {
         if self.layout_signature(cx) != self.signature {
             self.relayout(cx);
             if let Some(panel) = &self.assistant_panel {
+                panel.update(cx, |_, cx| cx.notify());
+            }
+            if let Some(panel) = self.s(cx).walkthrough.current() {
                 panel.update(cx, |_, cx| cx.notify());
             }
         } else {
@@ -710,23 +736,34 @@ impl DiffViewer {
     }
 
     pub fn filter(&self) -> FileFilter {
+        if let Some(scope) = &self.block_scope {
+            return scope.filter.clone();
+        }
         FileFilter::from_value(self.filters.get(&self.filter_key()))
+    }
+
+    fn in_block(&self, path: &str) -> bool {
+        self.block_scope.as_ref().is_none_or(|scope| scope.paths.contains(path))
     }
 
     /// Per file index: left out by the filter.
     pub fn filtered(&self) -> Vec<bool> {
         let filter = self.filter();
         self.view.summary.files.iter().map(|f| {
-            self.temporary.as_ref() != Some(&f.path) && !filter.off && filter_hides(&filter, &f.path)
+            self.temporary.as_ref() != Some(&f.path) && (!self.in_block(&f.path) || (!filter.off && filter_hides(&filter, &f.path)))
         }).collect()
     }
 
     fn mode_of_with(&self, index: usize, filtered: &[bool], cx: &App) -> Mode {
-        let s = self.s(cx);
-        let file = &self.view.summary.files[index];
         if filtered[index] {
             return Mode::Hidden;
         }
+        self.unfiltered_mode(index, cx)
+    }
+
+    fn unfiltered_mode(&self, index: usize, cx: &App) -> Mode {
+        let s = self.s(cx);
+        let file = &self.view.summary.files[index];
         let is_temp = self.temporary.as_deref() == Some(file.path.as_str());
         let hidden = !is_temp
             && (self.collapsed.contains(&file.path)
@@ -1902,9 +1939,64 @@ impl DiffViewer {
 
     // ---------- the file filter ----------
 
+    /// Block filters are local: even files hidden by the repo filter start out visible.
+    pub(crate) fn scope_block(&mut self, block: Option<(String, Vec<String>)>, cx: &mut Context<Self>) {
+        if let Some((title, paths)) = block {
+            // Segments are indexed by native file index. Use reading order for the first jump.
+            let files: HashMap<_, _> = self.view.summary.files.iter().enumerate().map(|(i, f)| (f.path.as_str(), i)).collect();
+            let first = paths.iter().find_map(|path| files.get(path.as_str()).copied());
+            if self.block_scope.is_none() {
+                self.record_anchor(cx);
+            }
+            let scope = self.block_scope.get_or_insert_with(|| BlockScope {
+                title: String::new(),
+                paths: HashSet::new(),
+                filter: FileFilter::default(),
+                anchor: self.anchor.take(),
+                pin: self.pinned.map(|(file, _)| file),
+                temporary: self.temporary.take(),
+                scroll_x: self.scroll_x,
+            });
+            scope.title = title;
+            scope.paths = paths.into_iter().collect();
+            scope.filter = FileFilter::default();
+            self.temporary = None;
+            if let Some(i) = first.filter(|&i| self.unfiltered_mode(i, cx) == Mode::Collapsed) {
+                self.temporary = Some(self.view.summary.files[i].path.clone());
+            }
+            self.scroll_x = px(0.);
+            self.reveal_file = first;
+            self.keep_file = None;
+            self.file_view = None;
+        } else if self.block_scope.is_some() {
+            self.leave_block();
+        } else {
+            return;
+        }
+        self.pending_file = None;
+        self.glide = None;
+        self.file_list_current = None;
+        self.rebuild(cx);
+        self.restore_anchor(true);
+        self.sync_assistant(cx);
+        cx.notify();
+    }
+
+    fn leave_block(&mut self) {
+        let Some(scope) = self.block_scope.take() else { return };
+        self.anchor = scope.anchor;
+        self.keep_file = scope.pin;
+        self.temporary = scope.temporary;
+        self.scroll_x = scope.scroll_x;
+    }
+
     pub fn change_filter(&mut self, next: FileFilter, cx: &mut Context<Self>) {
         let key = self.filter_key();
         self.change_layout(cx, |this, cx| {
+            if let Some(scope) = &mut this.block_scope {
+                scope.filter = next;
+                return;
+            }
             this.filters.shift_remove(&key);
             if !next.exts.is_empty() {
                 this.filters.insert(key, next.to_value());
@@ -2128,16 +2220,22 @@ impl DiffViewer {
     /// Scrolls to head line `line` of file `file` (switching it to side by side if only the full
     /// file has it) and flashes the rows up to head line `end`.
     pub fn jump_to_line(&mut self, file: usize, line: u32, end: u32, cx: &mut Context<Self>) {
-        let Ok(Some(location)) = self.backend.locate_line(self.view_id.clone(), file, line) else { return };
-        let last = if end > line { self.backend.locate_line(self.view_id.clone(), file, end).ok().flatten() } else { None };
+        self.jump_to_range(file, Side::Right, line, end, cx);
+    }
+
+    fn jump_to_range(&mut self, file: usize, side: Side, line: u32, end: u32, cx: &mut Context<Self>) {
+        let locate = |n| wispy_core::anchors::locate_line(&self.view, file, side, n);
+        let Some(location) = locate(line) else { return };
+        let last = if end > line { locate(end) } else { None };
         let segment = self.built.segments[file].clone();
         let path = self.view.summary.files[file].path.clone();
-        let shown = self.unified_offset(&self.built, file, &location, None, Some(line));
-        let tail = last.as_ref().and_then(|l| self.unified_offset(&self.built, file, l, None, Some(end)));
+        let unified = |location: &Location, n| self.unified_offset(&self.built, file, location, None, (side == Side::Right).then_some(n));
+        let shown = unified(&location, line);
+        let tail = last.as_ref().and_then(|l| unified(l, end));
         let to_split = (location.split.is_some() && shown.is_none()) || (last.as_ref().is_some_and(|l| l.split.is_some()) && tail.is_none());
         let folds = self.folds_in_range(file, &location, last.as_ref(), cx);
         if segment.mode == Mode::Collapsed || (segment.mode == Mode::Unified && (to_split || !folds.is_empty())) {
-            self.pending_jump = Some((file, line, end));
+            self.pending_jump = Some((file, side, line, end));
             self.change_layout(cx, |this, _| {
                 if !folds.is_empty() { this.open_folds.entry(file).or_default().extend(folds); }
                 this.expanded.insert(path.clone());
@@ -2193,6 +2291,7 @@ impl DiffViewer {
     }
 
     fn ensure_code_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<CodePanel> {
+        self.scope_block(None, cx);
         if let Some(Panel::Code(panel)) = &self.panel {
             return panel.clone();
         }
@@ -2275,8 +2374,13 @@ impl DiffViewer {
         self.panel = None;
         let lines = if thread.is_some() { None } else { self.selection_context(cx) };
         let Some(panel) = self.assistant_panel.clone() else { return };
+        if self.assistant.is_some() && self.assistant.as_ref() != Some(&panel) && !assistant::detached(cx) {
+            self.scope_block(None, cx);
+        }
         // Detached, it shows in its own window instead.
-        self.assistant = assistant::open(self, &panel, lines, thread, window, cx).then_some(panel);
+        if assistant::open(self, &panel, lines, thread, window, cx) {
+            self.assistant = Some(panel);
+        }
         cx.notify();
     }
 
@@ -2476,7 +2580,7 @@ impl DiffViewer {
             filter.exts.push(ext);
         }
         filter.off = false;
-        let next = self.view.summary.files.iter().enumerate().position(|(i, f)| i > here && !filter_hides(&filter, &f.path));
+        let next = self.view.summary.files.iter().enumerate().position(|(i, f)| i > here && self.in_block(&f.path) && !filter_hides(&filter, &f.path));
         if let Some(next) = next {
             self.pending_file = Some((here, next));
         }
@@ -2559,6 +2663,9 @@ impl DiffViewer {
         } else if self.filter_open {
             self.filter_open = false;
         } else if self.assistant.is_some() {
+            if self.assistant != self.assistant_panel {
+                self.scope_block(None, cx);
+            }
             self.assistant = None;
             assistant::forget_open(&self.session.clone(), &self.prs, cx);
         } else if self.panel.is_some() {
@@ -2750,14 +2857,15 @@ impl Focusable for DiffViewer {
 
 impl Render for DiffViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some((file, line, end)) = self.pending_jump_now.take() {
-            self.jump_to_line(file, line, end, cx);
+        if let Some((file, side, line, end)) = self.pending_jump_now.take() {
+            self.jump_to_range(file, side, line, end, cx);
         }
         // Read before the list lays out: rows drawn inside it can't ask the list.
         self.frame_current = self.current();
         if let Some(index) = self.fit_comment.take() {
             cx.defer_in(window, move |this, _, cx| this.fit_comment_card(index, cx));
         }
+        self.follow_reading(cx);
         if let Some(name) = self.pending_mark.take() {
             crate::perf_marks::mark(&format!("{name}:rendered"));
             window.on_next_frame(move |_, _| crate::perf_marks::mark(&format!("{name}:first-visible")));
@@ -2808,6 +2916,9 @@ impl Render for DiffViewer {
             .on_action(cx.listener(Self::on_usages))
             .on_action(cx.listener(Self::on_search))
             .on_action(cx.listener(Self::on_assistant))
+            .on_action(cx.listener(|this, _: &Walkthrough, window, cx| {
+                if this.keys_ok() { this.open_walkthrough(window, cx); }
+            }))
             .on_action(cx.listener(Self::on_escape))
             .on_action(cx.listener(Self::on_toggle_viewed))
             .on_action(cx.listener(Self::on_undo_viewed))
@@ -2851,7 +2962,14 @@ impl Render for DiffViewer {
                     .flex()
                     .flex_col()
                     .when(filtered_count > 0 && filtered_count == files_count, |d| {
-                        let message = if filtered_count == 1 { "The only file is".to_string() } else { format!("All {filtered_count} files are") };
+                        let scoped = self.block_scope.is_some();
+                        let message = if scoped {
+                            "No files in this block are visible in this view.".to_string()
+                        } else if filtered_count == 1 {
+                            "The only file is hidden by the file filter.".to_string()
+                        } else {
+                            format!("All {filtered_count} files are hidden by the file filter.")
+                        };
                         d.child(
                             div()
                                 .p(u(16.))
@@ -2859,11 +2977,17 @@ impl Render for DiffViewer {
                                 .gap(u(6.))
                                 .text_size(u(13.))
                                 .text_color(p.fg_muted)
-                                .child(format!("{message} hidden by the file filter."))
+                                .child(message)
                                 .child(
-                                    crate::ui::link_button("Show all files", cx)
+                                    crate::ui::link_button(if scoped { "Clear block scope" } else { "Show all files" }, cx)
                                         .id("show-all-files")
-                                        .on_click(cx.listener(|this, _, _, cx| this.change_filter(FileFilter::default(), cx))),
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if scoped {
+                                                this.scope_block(None, cx);
+                                            } else {
+                                                this.change_filter(FileFilter::default(), cx);
+                                            }
+                                        })),
                                 ),
                         )
                     })
