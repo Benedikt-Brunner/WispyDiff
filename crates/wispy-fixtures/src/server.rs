@@ -344,6 +344,29 @@ fn graphql(body: &Value, fixture: &Fixture, state: &mut State) -> (&'static str,
         }
         return ("200 OK", json!({ "data": { "resolveReviewThread": { "thread": { "id": id, "isResolved": true } } } }));
     }
+    if query.contains("issueOrPullRequest") {
+        let number = variables["number"].as_u64().unwrap_or_default();
+        let url = format!("https://github.com/{}/{}/issues/{number}", fixture.owner, fixture.repo);
+        let comments = json!({ "totalCount": 1, "nodes": [
+            { "body": "Reserved stock counts too.", "createdAt": "2026-09-29T10:00:00Z", "isMinimized": false, "author": { "login": "teammate" } }
+        ] });
+        let node = if let Some(pr) = fixture.prs.iter().find(|p| p.number == number) {
+            json!({
+                "__typename": "PullRequest", "title": pr.title, "body": description(number), "url": url, "createdAt": "2026-09-28T10:00:00Z",
+                "prState": "OPEN", "isDraft": state.draft(number), "author": { "login": "teammate" }, "labels": { "nodes": [] }, "comments": comments,
+                "closingIssuesReferences": { "nodes": [{ "number": 42, "title": "Check bin capacity", "state": "OPEN", "repository": { "nameWithOwner": format!("{}/{}", fixture.owner, fixture.repo) } }] },
+                "reviews": { "nodes": [] }
+            })
+        } else if number == 42 {
+            json!({
+                "__typename": "Issue", "title": "Check bin capacity", "body": "A bin must never hold more than its capacity.", "url": url,
+                "createdAt": "2026-09-27T10:00:00Z", "issueState": "OPEN", "author": { "login": "teammate" }, "labels": { "nodes": [{ "name": "bug" }] }, "comments": comments
+            })
+        } else {
+            Value::Null
+        };
+        return ("200 OK", json!({ "data": { "repository": { "isPrivate": false, "issueOrPullRequest": node } } }));
+    }
     if query.contains("viewerDefaultMergeMethod") {
         // #1 (yours, onto main) is green; the PRs above wait for checks.
         let number = variables["number"].as_u64().unwrap_or_default();

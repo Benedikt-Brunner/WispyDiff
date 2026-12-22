@@ -61,6 +61,9 @@ comments. Click a chat action to see the full comment and the lines it refers to
 edit the suggestion, or dismiss it. Only accepted suggestions become drafts. The assistant can
 revise its own untouched drafts. Changes to your drafts need your approval.
 
+The assistant can read the descriptions and comments of PRs and issues on GitHub to learn what a change
+is meant to do.
+
 The assistant can queue a GitHub conversation for resolution when the code fully addresses it.
 If a fix looks likely but needs confirmation, the assistant suggests resolving it and explains why.
 Nothing reaches GitHub until you submit. Other assistant conversations in the stack can exchange
