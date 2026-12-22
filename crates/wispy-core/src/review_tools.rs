@@ -66,6 +66,9 @@ const CONTEXT_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 /// download: both within the CLIs' tool timeout, [`crate::assistant::TOOL_TIMEOUT_SECS`]).
 const REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(240);
 
+/// A review summary's longest text, in characters.
+const SUMMARY_LIMIT: usize = 2000;
+
 impl<'a> ReviewTools<'a> {
     pub(crate) fn new(
         service: &'a PrService,
@@ -628,6 +631,25 @@ impl<'a> ReviewTools<'a> {
         Ok(if propose { "Waiting for reviewer approval." } else { "Walkthrough plan saved." }.into())
     }
 
+    fn set_summaries(&self, args: &Value) -> Result<String, String> {
+        if !matches!(self.caller.walkthrough, Some(WalkthroughRole::Planner)) {
+            return Err("only the walkthrough planner can call set_summaries".into());
+        }
+        #[derive(serde::Deserialize)]
+        struct Entry { pr: u64, text: String }
+        let entries: Vec<Entry> = serde_json::from_value(args["summaries"].clone()).map_err(|_| "provide summaries with pr and text")?;
+        if entries.is_empty() { return Err("provide at least one summary".into()); }
+        let mut summaries = std::collections::BTreeMap::new();
+        for Entry { pr, text } in entries {
+            if !self.caller.prs.contains(&pr) { return Err(format!("#{pr} isn't in this walkthrough")); }
+            let text = text.trim();
+            if text.is_empty() || text.chars().count() > SUMMARY_LIMIT { return Err(format!("write 1–{SUMMARY_LIMIT} characters for #{pr}")); }
+            if summaries.insert(pr, text.to_string()).is_some() { return Err(format!("provide one summary for #{pr}")); }
+        }
+        self.service.publish_summaries(&self.caller.id, summaries).map_err(|e| e.to_string())?;
+        Ok("Summaries saved for the reviewer to edit and submit.".into())
+    }
+
     fn view(&self) -> Result<Arc<DiffView>, String> {
         if let Some(view) = self.view.get() {
             return Ok(view.clone());
@@ -822,6 +844,23 @@ impl crate::mcp::Tools for ReviewTools<'_> {
                     }, "required":["assignments","affected"]}),
                 });
             }
+            if self.caller.plan.is_some() {
+                tools.push(Tool {
+                    name: "set_summaries",
+                    description: "Replace the review summaries, one per PR worth summarizing. Call it only when the reviewer asks for a summary. \
+                        First read list_findings, list_drafts and the block conversations. The reviewer edits each summary and submits it above that PR's comments, \
+                        so write to the PR's author, as the reviewer, in the language of the review comments. In a few sentences give the overall assessment, \
+                        what matters most before merging and which risks were checked without a problem. Claim only what the conversations support, \
+                        and never present a skipped block as reviewed. Leave out withdrawn findings and dismissed suggestions. Don't list every comment again. \
+                        Don't approve, request changes or mention blocks, agents or this walkthrough. Don't repeat the summaries in chat.",
+                    input_schema: json!({"type":"object", "required":["summaries"], "properties":{"summaries":{
+                        "type":"array", "minItems":1, "items":{"type":"object", "required":["pr","text"], "properties":{
+                            "pr":{"type":"integer", "description":"A PR number of this walkthrough."},
+                            "text":{"type":"string", "minLength":1, "maxLength":SUMMARY_LIMIT, "description":"GitHub Markdown."}
+                        }}
+                    }}}),
+                });
+            }
             let mut schema = json!({
                     "type": "object",
                     "properties": {
@@ -909,6 +948,7 @@ impl crate::mcp::Tools for ReviewTools<'_> {
                 Ok("Reload plan updated.".into())
             }
             "set_plan" => self.set_plan(args, false),
+            "set_summaries" => self.set_summaries(args),
             "set_locations" => self.set_locations(args),
             "propose_plan_change" => self.set_plan(args, true),
             "file_diff" => self.diff(args),

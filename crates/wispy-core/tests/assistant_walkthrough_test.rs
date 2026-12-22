@@ -143,4 +143,19 @@ fn planner_covers_the_full_range_and_blocks_review_the_saved_plan() {
     let unchanged = service.ask(&snapshot, (0, 1), Some(&planner.id), None, &[], &replay, |_| {}).unwrap();
     assert_eq!(unchanged.plan, planner.plan);
     assert!(unchanged.messages.last().unwrap().text.contains("set_plan: error:"));
+
+    // Only the planner summarizes, once per PR of its range. A rejected call keeps the last text.
+    let summaries = |entries: Value| json!(["set_summaries", {"summaries":entries}]);
+    let good = summaries(json!([{"pr":1, "text":" Check the upgrade. "}, {"pr":2, "text":"Docs match."}]));
+    let calls = json!([good, summaries(json!([])), summaries(json!([{"pr":3, "text":"Elsewhere"}])), summaries(json!([{"pr":1, "text":" "}])),
+        summaries(json!([{"pr":1, "text":"x".repeat(2001)}])), summaries(json!([{"pr":1, "text":"a"}, {"pr":1, "text":"b"}]))]);
+    let summarized = service.ask(&snapshot, (0, 1), Some(&planner.id), None, &[], &format!("tools:{calls}"), |_| {}).unwrap();
+    assert_eq!(summarized.messages.last().unwrap().text.matches("set_summaries: error:").count(), 5);
+    let expected = [(1, "Check the upgrade.".to_string()), (2, "Docs match.".to_string())].into();
+    assert_eq!(summarized.summaries, expected);
+    let saved = service.assistant_threads(&snapshot).unwrap();
+    assert_eq!(saved.iter().find(|t| t.id == planner.id).unwrap().summaries, expected);
+    let refused = service.ask(&snapshot, (0, 1), Some(&block.id), None, &[], &format!("tools:{}", json!([good])), |_| {}).unwrap();
+    assert!(refused.messages.last().unwrap().text.contains("only the walkthrough planner"));
+    assert!(refused.summaries.is_empty());
 }

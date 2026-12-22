@@ -1245,6 +1245,7 @@ impl PrService {
                     walkthrough: role,
                     plan: None,
                     plan_change: None,
+                    summaries: Default::default(),
                     block_ids: Vec::new(),
                     session: None,
                     selection: None,

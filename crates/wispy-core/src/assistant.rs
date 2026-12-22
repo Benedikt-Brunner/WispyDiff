@@ -975,6 +975,9 @@ pub struct Thread {
     pub plan: Option<WalkthroughPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_change: Option<PlanChange>,
+    /// Review summaries this planner wrote for the loaded head, by PR number.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub summaries: std::collections::BTreeMap<u64, String>,
     /// Reserved thread IDs for the planner's blocks, in plan order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub block_ids: Vec<String>,

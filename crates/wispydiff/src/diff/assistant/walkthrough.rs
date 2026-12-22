@@ -573,6 +573,21 @@ impl AssistantPanel {
         self.ask(question.into(), Vec::new(), choice, Turn::Question, cx);
     }
 
+    /// The planner knows the discussions, but only the panel knows what the reviewer decided.
+    fn write_summary(&mut self, cx: &mut Context<Self>) {
+        if self.in_block() || self.pending.is_some() || self.planner_busy() { return; }
+        let Some(planner) = self.planner() else { return };
+        let Some(plan) = &planner.plan else { return };
+        let walk = self.walk.as_ref().unwrap();
+        let titles = |marked: &HashSet<String>| plan.blocks.iter().zip(&planner.block_ids).filter(|(_, id)| marked.contains(*id))
+            .map(|(b, _)| format!("“{}”", b.title)).collect::<Vec<_>>().join(", ");
+        let mut question = "Write the review summary with set_summaries.".to_string();
+        for (label, marked) in [("I reviewed", &walk.reviewed), ("I skipped", &walk.skipped)] {
+            if !marked.is_empty() { question.push_str(&format!(" {label} {}.", titles(marked))); }
+        }
+        self.begin_review(&question, cx);
+    }
+
     pub(super) fn in_block(&self) -> bool {
         matches!(self.walk.as_ref().map(|w| &w.role), Some(WalkthroughRole::Block { .. }))
     }
@@ -914,7 +929,18 @@ impl AssistantPanel {
                 let drafts = session.iter().flat_map(|s| &s.read(cx).drafts);
                 let pending = drafts.clone().filter(|d| d.draft.status == DraftStatus::Suggested || d.draft.change.is_some()).count();
                 let total = drafts.filter(|d| d.draft.is_pending()).count();
+                let summaries = &self.planner().unwrap().summaries;
+                let ask = self.pending.is_none() && !self.planner_busy();
                 d.child(div().id("review-complete").text_color(p.accent).child(format!("Review complete · {total} drafts · {pending} proposals")).test_support())
+                    .when(!summaries.is_empty(), |d| d.child(div().id("review-summaries").max_h(u(200.)).overflow_y_scroll().flex().flex_col().gap(u(6.))
+                        .child(div().text_size(u(12.)).text_color(p.fg_muted).child("Review summary · Add it to your review in the submit sheet"))
+                        .children(summaries.iter().map(|(pr, text)| div()
+                            .when(summaries.len() > 1, |d| d.child(div().text_size(u(12.)).text_color(p.fg_muted).child(format!("#{pr}"))))
+                            .child(crate::markdown::markdown(SharedString::from(format!("review-summary-{pr}")), text, false, opts))))
+                        .test_support()))
+                    .when(ask, |d| d.child(div().flex().child(
+                        button(if summaries.is_empty() { "Write review summary" } else { "Rewrite summary" }, false, cx).id("write-summary")
+                            .on_click(cx.listener(|this, _, _, cx| this.write_summary(cx))).test_support())))
             })
             .when(!findings.is_empty(), |d| {
                 let n = findings.len();

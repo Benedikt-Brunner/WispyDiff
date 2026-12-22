@@ -117,7 +117,7 @@ Diffs, highlighting and symbol indexes are **precomputed per SHA in Rust**, cach
 
 The reviewer starts a guided review of the selected net diff, chooses which parts to read and decides what to send. Walkthrough agents use the same comment tools and review preferences as the regular Assistant.
 
-**Current implementation:** Plans persist across explicit reloads. Changed blocks lose stale context notes. The planner can assign new paths to existing blocks and flag indirect effects. Remaining paths stay in New files. Affected agents reassess findings after the planner finishes. The planner must fix missing coverage before publishing a plan. Regeneration archives discussions and retires open proposals. A regular Assistant chat can wake when selected for the same range. Other chats keep their mail queued. Both panels support draft suggestions, thread resolutions and protected edits. The optional submit summary uses open finding titles linked to that PR's planned drafts. See README for model defaults and local review instructions.
+**Current implementation:** Plans persist across explicit reloads. Changed blocks lose stale context notes. The planner can assign new paths to existing blocks and flag indirect effects. Remaining paths stay in New files. Affected agents reassess findings after the planner finishes. The planner must fix missing coverage before publishing a plan. Regeneration archives discussions and retires open proposals. A regular Assistant chat can wake when selected for the same range. Other chats keep their mail queued. Both panels support draft suggestions, thread resolutions and protected edits. Once every block is decided, the planner can write a review summary per PR for the submit sheet. Without one, the sheet offers the open finding titles linked to that PR's planned drafts. See README for model defaults and local review instructions.
 
 ### Start and resume
 
@@ -153,7 +153,7 @@ The reviewer starts a guided review of the selected net diff, chooses which part
 
 - **Mark reviewed** stays on the block. **Mark reviewed & next** wraps forward to the next undecided block, skipping reviewed and skipped blocks. Reopening a discussion preserves decisions. A new finding alone adds **New finding since review** until acknowledged, without clearing Reviewed. Busy, interrupted and error indicators are independent of review decisions.
 - **Mark covered files as viewed** is opt-in and remembered. Mark a file only when every covering block is reviewed (skipped does not count), using existing viewed-mark safeguards. File marks never complete blocks.
-- When all blocks are reviewed or skipped, show findings, drafts, pending suggestions, skipped and uncovered changes. Optionally generate a summary per PR and offer to copy it to the submit sheet. Never pick a verdict or submit automatically. The sheet remains usable throughout.
+- When all blocks are reviewed or skipped, show findings, drafts, pending suggestions, skipped and uncovered changes. **Write review summary** asks the planner for one per PR, telling it which blocks were reviewed and skipped. The panel shows the text, and the submit sheet offers **Use walkthrough summary** while that PR's summary field is empty. **Rewrite summary** replaces the text. Loading new commits discards it. Never write one unasked, pick a verdict or submit automatically. The sheet remains usable throughout.
 
 ### Comment decisions happen in the diff
 
@@ -173,6 +173,7 @@ Use the existing turn-scoped Wispy MCP server for both CLIs. Bind caller, stack,
 | `send_message` | Address an agent by stable ID with text, intent (`information`, `suggestion`, `user_request`) and, for delegated requests, the original message ID. Return delivery/queue status immediately. |
 | `set_plan`, `propose_plan_change` | Planner publishes initial coverage or a revision, or requests a structural decision against the current plan. Block agents send regrouping requests to the planner. |
 | `set_locations` | Replace the block's context notes in suggested order, usually 1–3, at most 5. Each has a title, a short Markdown explanation and 1–6 distinct locations within the assignment. An empty list means no extra context is needed. |
+| `set_summaries` | The planner replaces the review summaries, at most one per PR of the range (up to 2000 characters), when the reviewer asks. |
 | `list_findings`, `update_finding` | Read shared findings, attach evidence and record changed assessments, including attention on a reviewed block. Draft mutations still go through draft tools. |
 | `suggest_draft_comment`, `propose_draft_change` | Return a local proposal reference for a new comment or a proposed edit/removal of a specific draft version. |
 | `list_review_threads`, `resolve_thread`, `suggest_resolution` | Both panels can queue a fully addressed GitHub thread for resolution on submit. Fold it immediately, with a gutter shortcut to reopen and undo. If likely addressed but uncertain, show the reason in one sentence with **Resolve on submit / Dismiss**. Leave unaddressed threads alone. |

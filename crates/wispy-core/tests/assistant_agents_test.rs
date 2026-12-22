@@ -139,11 +139,13 @@ fn agents_discover_stack_peers_and_queue_verified_requests_until_a_successful_tu
         ["update_finding", {"title":"Invalid", "evidence":"unlinked", "status":"open", "draft":"unknown"}]]);
     let noted = service.ask(&single, (0, 0), Some(&block.id), None, &[], &format!("tools:{calls}"), |_| {}).unwrap();
     assert_eq!(noted.findings.len(), 1);
-    let calls = json!([["update_finding", {"id":noted.findings[0].id, "evidence":"handled upstream", "status":"withdrawn"}], ["list_findings", {}]]);
+    let calls = json!([["update_finding", {"id":noted.findings[0].id, "evidence":"handled upstream", "status":"withdrawn"}], ["list_findings", {}],
+        ["set_summaries", {"summaries":[{"pr":1, "text":"The guard is handled upstream."}]}]]);
     let revised = service.ask(&single, (0, 0), Some(&planner.id), None, &[], &format!("tools:{calls}"), |_| {}).unwrap();
     let history = &revised.messages.last().unwrap().text;
     assert!(history.contains("empty input") && history.contains("handled upstream") && history.contains(&block.id), "{history}");
     assert_eq!(revised.findings[0].title, "Missing guard");
+    assert_eq!(revised.summaries.len(), 1);
 
     // Drop the proposed guidance change so only b and c are new to the plan.
     origin.write(".wispy.toml", "review_instructions = 'Check the upgrade path'\n")
@@ -156,6 +158,7 @@ fn agents_discover_stack_peers_and_queue_verified_requests_until_a_successful_tu
     let updated = service.assistant_threads(&latest).unwrap();
     let revised = updated.iter().find(|t| t.id == planner.id).unwrap();
     assert_eq!(revised.changed_blocks, [block.id.clone()]);
+    assert!(revised.summaries.is_empty(), "a summary only speaks for the head it was written on");
     assert_eq!(revised.block_ids[0], block.id);
     assert_eq!(revised.plan.as_ref().unwrap().blocks.len(), 2);
     let retained = updated.iter().find(|t| t.id == block.id).unwrap();

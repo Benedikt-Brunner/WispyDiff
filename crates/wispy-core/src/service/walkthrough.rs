@@ -134,6 +134,13 @@ impl PrService {
         Ok(())
     }
 
+    pub(crate) fn publish_summaries(&self, id: &str, summaries: std::collections::BTreeMap<u64, String>) -> Result<()> {
+        let mut active = self.active_agents.lock().unwrap_or_else(|p| p.into_inner());
+        let planner = active.get_mut(id).ok_or_else(|| Error::Assistant("turn over".into()))?;
+        planner.summaries = summaries;
+        Ok(())
+    }
+
     pub fn reset_walkthrough_session(&self, id: &str) -> Result<()> {
         let _versions = self.walkthrough_versions.write().unwrap_or_else(|p| p.into_inner());
         let mut thread = self.cache.assistant_thread(id)?.filter(|t| !t.archived && t.walkthrough.is_some() && t.messages.last().is_some_and(|m| m.error))
@@ -188,6 +195,7 @@ impl PrService {
             planner.reload_scope = Some(added);
             notices.push(reload_notice(id, id, format!("Loaded revision. Changed or removed paths: {}", serde_json::to_string(&paths).map_err(Error::codec)?)));
             planner.plan_change = None;
+            planner.summaries.clear();
             let ids = planner.block_ids.clone();
             let changed = planner.changed_blocks.clone();
             let plan = plan.clone();

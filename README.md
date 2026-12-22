@@ -84,6 +84,10 @@ After loading, the planner checks for indirect effects and assigns related new f
 blocks. Other additions stay in **New files**. Affected agents reassess findings and drafts.
 Feedback-only fixes and mechanical changes keep your review mark. Significant changes reopen the block.
 
+When every block is reviewed or skipped, **Write review summary** asks the planner for a summary per
+PR. In the submit sheet, **Use walkthrough summary** copies it into the PR's summary field, where you
+can edit it. The planner never picks a verdict.
+
 Both panels share the same drafts, suggestions and resolution tools.
 
 Use the model picker to save the current agent, model and effort for future planners or blocks.

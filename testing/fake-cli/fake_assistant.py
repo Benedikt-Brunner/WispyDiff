@@ -55,6 +55,12 @@ def main(provider):
             "excluded": [],
         })
         answer = "Plan ready."
+    if question.startswith("Write the review summary"):
+        tools = Tools(provider, args)
+        tools.call("list_findings", {})
+        prs = [a["prs"] for a in json.loads(tools.call("list_agents", {})[1]) if a["current"]][0]
+        tools.call("set_summaries", {"summaries": [{"pr": pr, "text": f"The **capacity checks** in #{pr} hold up. Please cover the edge case before merging."} for pr in prs]})
+        answer = "Summary ready."
     if question == "Review this block.":
         tools = Tools(provider, args)
         match = re.search(r"reviewing walkthrough block (\d+): .*?Whole plan in reading order: (.*)", prompt)
